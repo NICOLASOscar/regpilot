@@ -33,9 +33,10 @@ RegPilot est un agent d'IA entièrement local qui lit la datasheet d'un composan
 écrit un driver C, le compile et le teste contre un modèle simulé du composant, puis se corrige
 jusqu'à ce que les tests passent. Ce document décrit le système, le protocole de l'étude matérielle
 (MacBook Air M2 8~Go, NVIDIA GTX~1050~Ti 4~Go, GPU loué de 16~Go servant de proxy à une RTX~5080) et
-les premières mesures, obtenues sur la GTX~1050~Ti avec Qwen3~4B. Ces mesures montrent déjà où se situe la
+les premières mesures, obtenues avec Qwen3~4B sur la GTX~1050~Ti et sur le MacBook Air M2. Ces mesures montrent déjà où se situe la
 limite d'un petit GPU : le modèle ne tient qu'en partie en VRAM, la génération plafonne à
-\SIrange{4}{11}{tok/s}, et le modèle 4B n'a pas encore produit un driver complet.
+\SIrange{4}{11}{tok/s}, et le modèle 4B n'a pas encore produit un driver complet. Sur le M2, le même modèle
+tient entièrement en mémoire GPU et génère à \SIrange{19}{27}{tok/s}.
 Les sections marquées \todo{\ldots} seront complétées pendant la campagne de mesures.
 \textbf{Aucun chiffre de ce document n'est estimé ou extrapolé} : tous viennent des traces
 d'exécution versionnées.
@@ -67,8 +68,8 @@ il peut lire d'un coup.
         ($k=60$) avec une recherche littérale sur les identifiants exacts (\code{Reg*}, \code{0x..},
         \code{dig\_*}). Les petits modèles d'embedding représentent mal ce type de tokens.
   \item \textbf{Boucle d'agent} : appel d'outils natif d'Ollama, avec deux outils de lecture
-        (\code{search\_datasheet}, \code{read\_page}). Le code~C est rendu dans un bloc de code Markdown
-        \texttt{c} et non dans un argument JSON : nos essais montrent que les petits
+        (\code{search\_datasheet}, \code{read\_page}). Le code~C est rendu dans un bloc
+        Markdown \texttt{c} et non dans un argument JSON : nos essais montrent que les petits
         modèles cassent l'échappement de 150~lignes de C dans du JSON.
   \item \textbf{Vérification} : compilation (\code{-Wall -Wextra}, ASan, UBSan) puis exécution des tests
         d'acceptation contre un mock du composant au niveau registre. Les erreurs sont renvoyées au modèle
@@ -168,10 +169,10 @@ l'exécution~2). Plus le contexte grandit, plus la génération ralentit (figure
 \end{figure}
 
 \subsection{Choix du modèle}
-La variante hybride \code{qwen3:4b} (avec raisonnement) a été écartée : même avec \code{think=false}, une requête a
+{\sloppy La variante hybride \code{qwen3:4b} (avec raisonnement) a été écartée : même avec \code{think=false}, une requête a
 généré plus de 4400~tokens sans appeler l'outil demandé. La variante \code{qwen3:4b-instruct-2507}\linebreak[2] appelle
 l'outil directement (28~tokens, \SI{2.5}{s} une fois le modèle chargé) et produit une sortie identique d'une
-exécution à l'autre à $T=0$. C'est elle que nous utilisons.
+exécution à l'autre à $T=0$. C'est elle que nous utilisons.\par}
 
 \subsection{Qualité de la recherche}
 Index : 391~blocs (SX1272 Rev.~4, 129~pages~; BME280 rév.~1.24, 60~pages), construits en $\approx$\SI{49}{s}~;
@@ -209,6 +210,53 @@ ensuite dans une boucle (\code{dig\_P131}, \code{dig\_P132}, \ldots) jusqu'à at
 4096~tokens. Ce seul tour a duré \SI{1086}{s} à \SI{3.9}{tok/s}. Le code n'a pas été compilé, faute de bloc
 \texttt{\`{}\`{}\`{}c} fermé.
 
+\section{Premières mesures sur le MacBook Air M2}\label{sec:m2}
+Même version d'Ollama (0.40.15), mêmes fichiers de modèle (empreintes \code{0edcdef34593} pour Qwen3~4B et
+\code{0a109f422b47} pour \code{nomic-embed-text}, identiques à celles du PC GTX~1050~Ti), mêmes options
+($T=0$, seed 42, \code{num\_ctx}~$=8192$). Le script \code{bench/speed.py} envoie un extrait de la datasheet du BME280
+de trois tailles, 3~fois chacune, avec un préfixe unique à chaque requête pour que le cache de préfixe ne serve pas, et
+demande 200~tokens de sortie. Le modèle chargé occupe \SI{3.8}{Go}, \textbf{entièrement en mémoire GPU} (Metal).
+
+\begin{table}[h]\centering
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+Contexte (tokens) & Prompt (tok/s) & Génération (tok/s) & Premier token (s) \\
+\midrule
+656 & 238 & 27,0 & 2,8 \\
+\num{1670} & 233 & 25,7 & 7,2 \\
+\num{4707} & 200 & 20,4 & 23,6 \\
+\bottomrule
+\end{tabular}
+\caption{Qwen3~4B Instruct-2507 Q4\_K\_M sur MacBook Air M2 8~Go, médianes de 3~répétitions. Chargement à froid~: \SI{5.2}{s}.
+Données~: \code{bench/results/speed-mac-m2-8gb.json}.}
+\end{table}
+
+Les écarts entre répétitions restent sous \SI{2}{tok/s}. Comme sur la GTX~1050~Ti, la génération ralentit quand le contexte
+grandit (\SI{-24}{\percent} entre 656 et \num{4707}~tokens), et le traitement du prompt domine le temps de réponse sur un
+long contexte : près de \SI{24}{s} avant le premier token pour \num{4700}~tokens. Pour un contexte comparable, la génération
+est environ \textbf{3 fois plus rapide} que dans la boucle d'agent sur la GTX~1050~Ti (\SI{20}{tok/s} contre
+\SIrange{4}{7}{tok/s}). Le traitement du prompt, lui, est du même ordre (\SI{200}{} à \SI{240}{tok/s} contre
+$\approx$\SI{240}{tok/s} à froid). À ce débit, un driver de 4000~tokens s'écrit en un peu plus de \SI{3}{min}.
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.8\linewidth,height=5.5cm,xlabel={Taille du contexte (tokens)},ylabel={Génération (tok/s)},
+  legend pos=outer north east,legend style={font=\small},grid=major,grid style={gray!25},ymin=0]
+\addplot[only marks,mark=*,blue] table[x=prompt_tokens,y=gen_tps,col sep=comma]{data/run1_turns.csv};
+\addplot[only marks,mark=triangle*,red] table[x=prompt_tokens,y=gen_tps,col sep=comma]{data/run2_turns.csv};
+\addplot[only marks,mark=square*,teal] table[x=prompt_tokens,y=gen_tps,col sep=comma]{data/mac_speed.csv};
+\legend{1050~Ti exéc.~1,1050~Ti exéc.~2,M2 \code{speed.py}}
+\end{axis}
+\end{tikzpicture}
+\caption{Débit de génération selon le contexte, GTX~1050~Ti (boucle d'agent) et MacBook Air M2 (mesure isolée).}
+\label{fig:m2}
+\end{figure}
+
+\paragraph{Réserves.} Cette mesure est isolée (une requête à la fois), alors que les points de la GTX~1050~Ti viennent de la
+boucle d'agent~; les conditions ne sont donc pas strictement identiques. Le Mac était sur secteur mais avec une batterie
+à 26\,\%. La mémoire au pic, la consommation (\code{powermetrics}) et l'exécution complète de l'agent n'ont pas encore été
+mesurées sur le M2. \todo{Relancer \code{bench/speed.py} sur la GTX~1050~Ti pour une comparaison à protocole identique.}
+
 \section{Discussion}
 Ces deux échecs indiquent des besoins matériels concrets :
 \begin{itemize}
@@ -220,7 +268,10 @@ Ces deux échecs indiquent des besoins matériels concrets :
   \item \textbf{La VRAM} : sur 4~Go, le cache KV d'un contexte de 8k tokens pousse 15~couches sur le CPU.
         \todo{débit avec \code{num\_ctx}~4096, cache KV q8 et modèle 1.7B entièrement sur le GPU}.
 \end{itemize}
-\todo{Comparaison M2 8~Go et GPU 16~Go~: tok/s, mémoire au pic, plus gros modèle exécutable, taux de réussite.}
+Le M2 8~Go règle déjà le problème de vitesse pour le modèle 4B (section~\ref{sec:m2})~: le modèle et son cache KV de 8k tokens
+tiennent dans la mémoire unifiée, et la génération atteint \SIrange{20}{27}{tok/s}. Reste à savoir si le 8B
+($\approx$\SI{5}{Go} quantifié) y tient encore avec l'OS.
+\todo{Comparaison M2 8~Go et GPU 16~Go~: mémoire au pic, plus gros modèle exécutable, taux de réussite.}
 
 \section{Limites}
 \begin{itemize}
@@ -247,7 +298,8 @@ Ces deux échecs indiquent des besoins matériels concrets :
 L'infrastructure fonctionne et a été validée : la recherche retrouve le bon passage dans les 5~premiers résultats
 pour 20~questions sur 20, et le banc de test est vérifié dans les deux sens (un driver vide échoue, la référence passe).
 Sur une GTX~1050~Ti, Qwen3~4B ne tient qu'en partie en VRAM et ne dépasse pas \SI{12}{tok/s}. Il sait chercher la
-bonne information, mais n'a pas encore produit de driver complet. La suite de l'étude mesurera ce qu'apportent les
+bonne information, mais n'a pas encore produit de driver complet. Sur un MacBook Air M2 8~Go, le même modèle tient
+entièrement en mémoire GPU et génère environ 3 fois plus vite (\SIrange{20}{27}{tok/s}). La suite de l'étude mesurera ce qu'apportent les
 modèles plus gros et la mémoire supplémentaire.
 
 \end{document}
