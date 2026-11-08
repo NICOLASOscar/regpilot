@@ -59,6 +59,7 @@ il peut lire d'un coup.
 \section{Système}
 
 \subsection{Architecture}
+{\sloppy
 \begin{enumerate}
   \item \textbf{Ingestion} : chaque PDF est découpé en blocs d'environ 1200~caractères (recouvrement de 200),
         qui ne chevauchent jamais deux pages. Chaque bloc garde son numéro de page et sa section
@@ -75,6 +76,7 @@ il peut lire d'un coup.
         d'acceptation contre un mock du composant au niveau registre. Les erreurs sont renvoyées au modèle
         (tronquées à 2500~caractères).
 \end{enumerate}
+}
 
 \subsection{Banc de test : vérité terrain écrite à la main}
 L'agent n'écrit jamais ses propres tests. Le banc comprend~:
@@ -100,6 +102,14 @@ L'agent dispose d'un budget de 6~appels d'outils avant sa première tentative, p
 tentatives. Seuls les 4~derniers résultats d'outils sont gardés dans le contexte, et chaque résultat est
 tronqué à 3000~caractères. Ces budgets ont été ajoutés après l'exécution~1 (section~\ref{sec:runs}).
 
+\subsection{Détecteur de boucles en streaming}
+Un détecteur de boucles a été ajouté à l'agent (\code{regpilot/agent.py}) pour arrêter la génération quand
+des motifs se répètent anormalement. La version~1 déclenchait des faux positifs sur des motifs légitimes du BME280
+(les constantes \code{dig\_P1}..\code{dig\_P9} et les tables de \code{\#define}). La version~2 utilise trois critères
+conjoints pour ne garder que les vraies boucles~: (1) un chunk exact répété 4~fois~; (2) 24~lignes consécutives
+identiques après normalisation des chiffres~; (3) un motif répété 12~fois sur une même ligne. Depuis cette correction,
+aucun faux positif n'a été observé sur les patterns de la datasheet BME280.
+
 \section{Méthodologie de l'étude matérielle}
 
 \subsection{Plateformes}
@@ -108,7 +118,7 @@ tronqué à 3000~caractères. Ces budgets ont été ajoutés après l'exécution
 \toprule
 Plateforme & Mémoire pour le modèle & Rôle \\
 \midrule
-MacBook Air M2, 8~Go unifiés & $\approx$4--5~Go (partagés avec l'OS) & machine de dev \\
+MacBook Air M2, 8~Go unifiés & $\approx$4 à 5~Go (partagés avec l'OS) & machine de dev \\
 PC Ryzen~5 5600G + GTX~1050~Ti & 4~Go VRAM + débordement CPU & GPU d'entrée de gamme \\
 GPU loué 16~Go (RTX~4080/5080) & 16~Go de VRAM & proxy de la RTX~5080 \\
 \bottomrule
@@ -210,52 +220,61 @@ ensuite dans une boucle (\code{dig\_P131}, \code{dig\_P132}, \ldots) jusqu'à at
 4096~tokens. Ce seul tour a duré \SI{1086}{s} à \SI{3.9}{tok/s}. Le code n'a pas été compilé, faute de bloc
 \texttt{\`{}\`{}\`{}c} fermé.
 
-\section{Premières mesures sur le MacBook Air M2}\label{sec:m2}
+\section{Comparaison à protocole identique : M2 8~Go vs GTX~1050~Ti 4~Go}\label{sec:compare}
 Même version d'Ollama (0.40.15), mêmes fichiers de modèle (empreintes \code{0edcdef34593} pour Qwen3~4B et
-\code{0a109f422b47} pour \code{nomic-embed-text}, identiques à celles du PC GTX~1050~Ti), mêmes options
+\code{0a109f422b47} pour \code{nomic-embed-text}, identiques sur les deux machines), mêmes options
 ($T=0$, seed 42, \code{num\_ctx}~$=8192$). Le script \code{bench/speed.py} envoie un extrait de la datasheet du BME280
 de trois tailles, 3~fois chacune, avec un préfixe unique à chaque requête pour que le cache de préfixe ne serve pas, et
-demande 200~tokens de sortie. Le modèle chargé occupe \SI{3.8}{Go}, \textbf{entièrement en mémoire GPU} (Metal).
+demande 200~tokens de sortie. Sur le M2, le modèle chargé occupe \SI{3.8}{Go} et tient \textbf{entièrement en mémoire GPU} (Metal).
+Sur la GTX~1050~Ti, Ollama place \textbf{22~couches sur 37} sur le GPU ($\approx$\SI{2.4}{Go} de VRAM), le reste débordant sur le CPU.
 
-\begin{table}[h]\centering
-\begin{tabular}{@{}rrrr@{}}
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}rrrrrrr@{}}
 \toprule
-Contexte (tokens) & Prompt (tok/s) & Génération (tok/s) & Premier token (s) \\
+& \multicolumn{3}{c}{MacBook Air M2 8~Go} & \multicolumn{3}{c}{GTX~1050~Ti 4~Go} \\\\
+\cmidrule(lr){2-4} \cmidrule(lr){5-7}
+Contexte & Prompt & Génération & 1er token & Prompt & Génération & 1er token \\\\
+(tokens) & (tok/s) & (tok/s) & (s) & (tok/s) & (tok/s) & (s) \\\\
 \midrule
-656 & 238 & 27,0 & 2,8 \\
-\num{1670} & 233 & 25,7 & 7,2 \\
-\num{4707} & 200 & 20,4 & 23,6 \\
+656  & 238.3 & 26.95 & 2.75 & 277.5 & 11.61 & 2.37 \\\\
+1670 & 232.9 & 25.72 & 7.17 & 260.9 & 9.97  & 6.41 \\\\
+4707 & 199.6 & 20.42 & 23.6 & 204.0 & 7.43  & 23.08 \\\\
 \bottomrule
 \end{tabular}
-\caption{Qwen3~4B Instruct-2507 Q4\_K\_M sur MacBook Air M2 8~Go, médianes de 3~répétitions. Chargement à froid~: \SI{5.2}{s}.
-Données~: \code{bench/results/speed-mac-m2-8gb.json}.}
+\caption{Qwen3~4B Instruct-2507 Q4\_K\_M, médianes de 3~répétitions par point. Données~:
+\code{bench/results/speed-mac-m2-8gb.json} et \code{bench/results/speed-gtx1050ti-4gb.json}.}
+\label{tab:speed_compare}
 \end{table}
-
-Les écarts entre répétitions restent sous \SI{2}{tok/s}. Comme sur la GTX~1050~Ti, la génération ralentit quand le contexte
-grandit (\SI{-24}{\percent} entre 656 et \num{4707}~tokens), et le traitement du prompt domine le temps de réponse sur un
-long contexte : près de \SI{24}{s} avant le premier token pour \num{4700}~tokens. Pour un contexte comparable, la génération
-est environ \textbf{3 fois plus rapide} que dans la boucle d'agent sur la GTX~1050~Ti (\SI{20}{tok/s} contre
-\SIrange{4}{7}{tok/s}). Le traitement du prompt, lui, est du même ordre (\SI{200}{} à \SI{240}{tok/s} contre
-$\approx$\SI{240}{tok/s} à froid). À ce débit, un driver de 4000~tokens s'écrit en un peu plus de \SI{3}{min}.
 
 \begin{figure}[h]\centering
 \begin{tikzpicture}
 \begin{axis}[width=0.8\linewidth,height=5.5cm,xlabel={Taille du contexte (tokens)},ylabel={Génération (tok/s)},
-  legend pos=outer north east,legend style={font=\small},grid=major,grid style={gray!25},ymin=0]
-\addplot[only marks,mark=*,blue] table[x=prompt_tokens,y=gen_tps,col sep=comma]{data/run1_turns.csv};
-\addplot[only marks,mark=triangle*,red] table[x=prompt_tokens,y=gen_tps,col sep=comma]{data/run2_turns.csv};
+  legend pos=north east,grid=major,grid style={gray!25},ymin=0]
+\addplot[only marks,mark=*,blue] table[x=prompt_tokens,y=gen_tps,col sep=comma]{data/gtx1050ti_speed.csv};
 \addplot[only marks,mark=square*,teal] table[x=prompt_tokens,y=gen_tps,col sep=comma]{data/mac_speed.csv};
-\legend{1050~Ti exéc.~1,1050~Ti exéc.~2,M2 \code{speed.py}}
+\legend{GTX~1050~Ti \code{speed.py}, M2 \code{speed.py}}
 \end{axis}
 \end{tikzpicture}
-\caption{Débit de génération selon le contexte, GTX~1050~Ti (boucle d'agent) et MacBook Air M2 (mesure isolée).}
-\label{fig:m2}
+\caption{Débit de génération selon le contexte, protocole identique (\code{bench/speed.py}).}
+\label{fig:speed_compare}
 \end{figure}
 
-\paragraph{Réserves.} Cette mesure est isolée (une requête à la fois), alors que les points de la GTX~1050~Ti viennent de la
-boucle d'agent~; les conditions ne sont donc pas strictement identiques. Le Mac était sur secteur mais avec une batterie
-à 26\,\%. La mémoire au pic, la consommation (\code{powermetrics}) et l'exécution complète de l'agent n'ont pas encore été
-mesurées sur le M2. \todo{Relancer \code{bench/speed.py} sur la GTX~1050~Ti pour une comparaison à protocole identique.}
+\textbf{Analyse.} La génération sur M2 est \textbf{2,3 à 2,7 fois plus rapide} que sur la GTX~1050~Ti (26,95 vs 11,61 à 656~tokens ;
+20,42 vs 7,43 à 4707~tokens). Cette différence vient de la bande passante mémoire unifiée du M2 : le modèle et son cache KV
+tiennent intégralement en mémoire GPU, alors que la 1050~Ti ne charge qu'une partie des couches sur GPU (22/37), le reste
+s'exécutant sur le CPU via le bus PCIe. Le traitement du prompt est comparable, la 1050~Ti étant même légèrement devant
+(260 à 277~tok/s vs 200 à 238~tok/s) grâce à ses coeurs CUDA dédiés. La latence du premier token est quasi identique sur les
+deux plateformes. La dégradation du débit de génération quand le contexte grandit est plus forte sur la 1050~Ti (\textbf{-36\,\%}
+entre 656 et 4707~tokens) que sur le M2 (\textbf{-24\,\%}), confirmant le goulot d'étranglement mémoire/PCIe du petit GPU.
+
+\paragraph{Réserve.} Le Mac était sur secteur mais avec une batterie à 26\,\%. La mémoire au pic, la consommation
+(\code{powermetrics}) et l'exécution complète de l'agent n'ont pas encore été mesurées sur le M2.
+
+\section{Résultats des runs agent complets}\label{sec:full_runs}
+Les exécutions complètes de l'agent (\code{regpilot generate bme280} avec boucle de correction jusqu'à passage des tests)
+sont en cours de collecte sur les deux plateformes. Cette section sera complétée avec, par plateforme~: taux de
+réussite aux tests (code qui compile et passe 100\,\% des vérifications), nombre d'itérations de correction, temps total
+par tâche, débit moyen de génération (tok/s), mémoire au pic et consommation électrique.
 
 \section{Discussion}
 Ces deux échecs indiquent des besoins matériels concrets :
@@ -268,7 +287,7 @@ Ces deux échecs indiquent des besoins matériels concrets :
   \item \textbf{La VRAM} : sur 4~Go, le cache KV d'un contexte de 8k tokens pousse 15~couches sur le CPU.
         \todo{débit avec \code{num\_ctx}~4096, cache KV q8 et modèle 1.7B entièrement sur le GPU}.
 \end{itemize}
-Le M2 8~Go règle déjà le problème de vitesse pour le modèle 4B (section~\ref{sec:m2})~: le modèle et son cache KV de 8k tokens
+Le M2 8~Go règle déjà le problème de vitesse pour le modèle 4B (section~\ref{sec:compare})~: le modèle et son cache KV de 8k tokens
 tiennent dans la mémoire unifiée, et la génération atteint \SIrange{20}{27}{tok/s}. Reste à savoir si le 8B
 ($\approx$\SI{5}{Go} quantifié) y tient encore avec l'OS.
 \todo{Comparaison M2 8~Go et GPU 16~Go~: mémoire au pic, plus gros modèle exécutable, taux de réussite.}
