@@ -75,10 +75,11 @@ strictly from the component datasheet, which you can only see through your tools
 Rules:
 - Look things up before writing: register addresses, bit fields, byte order, formulas.
   Never guess a register address — search for it.
-- All bus access goes through hal.h (hal_i2c_read / hal_i2c_write / hal_spi_read /
-  hal_spi_write / hal_delay_ms). Use the bus type appropriate for the component.
+- All bus access goes through hal.h (hal_i2c_read / hal_i2c_write for I2C devices,
+  hal_spi_read / hal_spi_write for SPI devices, plus hal_delay_ms). Use the bus type
+  appropriate for the component as shown in its datasheet.
 - Implement exactly the API in the provided header; include only the component header
-  (e.g. "bme280.h" or "sx1272.h"), <stdint.h>, <stddef.h>, <string.h>.
+  (e.g. "bme280.h", "sx1272.h", or similar), <stdint.h>, <stddef.h>, <string.h>.
 - When you are ready, answer with the COMPLETE driver source file in ONE ```c block
   (no tool call in that message). The harness compiles it and runs hand-written tests,
   then sends you the results. Fix the code from the feedback and resend the full file.
