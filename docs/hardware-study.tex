@@ -263,7 +263,7 @@ Contexte & Prompt & Génération & 1er token & Prompt & Génération & 1er token
 20,42 vs 7,43 à 4707~tokens). Cette différence vient de la bande passante mémoire unifiée du M2 : le modèle et son cache KV
 tiennent intégralement en mémoire GPU, alors que la 1050~Ti ne charge qu'une partie des couches sur GPU (22/37), le reste
 s'exécutant sur le CPU via le bus PCIe. Le traitement du prompt est comparable, la 1050~Ti étant même légèrement devant
-(260 à 277~tok/s vs 200 à 238~tok/s) grâce à ses coeurs CUDA dédiés. La latence du premier token est quasi identique sur les
+(260 à 277~tok/s vs 200 à 238~tok/s) grâce à ses cœurs CUDA dédiés. La latence du premier token est quasi identique sur les
 deux plateformes. La dégradation du débit de génération quand le contexte grandit est plus forte sur la 1050~Ti (\textbf{-36\,\%}
 entre 656 et 4707~tokens) que sur le M2 (\textbf{-24\,\%}), confirmant le goulot d'étranglement mémoire/PCIe du petit GPU.
 
