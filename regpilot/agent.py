@@ -43,14 +43,18 @@ def _looping(text: str) -> bool:
     tail = text[-3000:]
     if EXACT_LOOP.search(tail):
         return True
-    if INLINE_LOOP.search(re.sub(r"\d+", "#", tail)):
+    if INLINE_LOOP.search(re.sub(r"0[xX][0-9A-Fa-f]+|\d+", "#", tail)):
         return True
-    lines = [re.sub(r"\d+", "#", l.strip()) for l in tail.splitlines() if l.strip()]
-    run = 1
-    for a, b in zip(lines, lines[1:]):
-        run = run + 1 if a == b else 1
-        if run >= NORM_RUN:
-            return True
+    lines = [re.sub(r"0[xX][0-9A-Fa-f]+|\d+", "#", l.strip()) for l in tail.splitlines() if l.strip()]
+    # Same normalised line block (period 1-4 lines) repeating, e.g. counters
+    # "dig_T24, dig_T25, ..." interleaved with "if (err) return err;".
+    for period in range(1, 5):
+        need = NORM_RUN * period if period > 1 else NORM_RUN
+        run = 0
+        for i in range(period, len(lines)):
+            run = run + 1 if lines[i] == lines[i - period] else 0
+            if run >= need:
+                return True
     return False
 
 TOOLS = [
@@ -187,6 +191,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     nudged = False
     budget = RESEARCH_BUDGET
     seen_calls: set[str] = set()
+    prev_truncated = ""
 
     while res.turns < max_turns and res.attempts < cfg.max_iterations:
         res.turns += 1
@@ -266,6 +271,21 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             continue
 
         m = CODE_BLOCK.search(msg.content or "")
+        truncated = bool(last and getattr(last, "done_reason", None) == "length")
+        if not m and truncated:
+            # Hit num_predict without closing the code block. At temperature 0 the
+            # same context gives the same output, so a repeat means a dead loop.
+            if content == prev_truncated:
+                res.tool_calls["truncation_aborts"] = 1
+                say("   identical truncated output twice -> aborting run")
+                break
+            prev_truncated = content
+            messages[-1]["content"] = "[truncated answer, discarded]"
+            messages.append({"role": "user", "content":
+                f"Your answer was cut at the {NUM_PREDICT}-token limit before the code block "
+                "closed. Write a SHORTER complete driver: use loops/burst reads instead of "
+                "repeating near-identical lines, no long comments, in one ```c block."})
+            continue
         if not m:
             if nudged:
                 messages.append({"role": "user", "content":
