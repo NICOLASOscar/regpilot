@@ -1,0 +1,21 @@
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+build/
+dist/
+# datasheets sous copyright : jamais commitées
+datasheets/*.pdf
+# index vectoriel local
+.chroma/
+data/
+# config locale (peut contenir des chemins perso)
+config.yaml
+# sorties de l'agent
+workspace/
+*.o
+*.out
+.env
+
+# notes perso (stratégie, planning) : jamais publiées
+private/
