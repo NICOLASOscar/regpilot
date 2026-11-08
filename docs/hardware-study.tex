@@ -23,7 +23,7 @@
 \title{RegPilot~: un agent local datasheet $\rightarrow$ driver C testé\\[0.3em]
 \large Étude d'adéquation au matériel (version de travail)}
 \author{Oscar Nicolas}
-\date{Version du 8 novembre 2026 --- résultats préliminaires}
+\date{Version du 8 novembre 2026, résultats préliminaires}
 
 \begin{document}
 \maketitle
@@ -198,11 +198,11 @@ Code produit & non & oui, dégénéré \\
 \caption{Deux exécutions de \code{regpilot generate bme280} sur la GTX~1050~Ti (Qwen3~4B).}
 \end{table}
 
-\paragraph{Exécution 1 --- boucle de recherche infinie.} Sans budget, le modèle lit la datasheet page par page
+\paragraph{Exécution 1 : boucle de recherche infinie.} Sans budget, le modèle lit la datasheet page par page
 (pages 23 à 43) sans jamais passer à l'écriture du code. Le contexte reste borné, car seuls les derniers résultats
 sont gardés, mais la tâche n'avance pas.
 
-\paragraph{Exécution 2 --- dégénérescence répétitive.} Avec le budget, le modèle fait 6~recherches ciblées
+\paragraph{Exécution 2 : dégénérescence répétitive.} Avec le budget, le modèle fait 6~recherches ciblées
 (carte des registres, registres de calibration \code{dig\_T1}\ldots\code{dig\_H6}), puis écrit enfin un driver.
 Le début du code est correct : identifiant \code{0xD0}/\code{0x60}, avec la page citée en commentaire. Mais la génération part
 ensuite dans une boucle (\code{dig\_P131}, \code{dig\_P132}, \ldots) jusqu'à atteindre le plafond de

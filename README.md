@@ -1,6 +1,6 @@
 # RegPilot
 
-> Le copilote local qui lit les registres à ta place : une datasheet en entrée, un driver C qui compile et passe ses tests en sortie — avec les pages citées. 100 % local, aucune API cloud.
+> Le copilote local qui lit les registres à ta place : une datasheet en entrée, un driver C qui compile et passe ses tests en sortie, avec les pages citées. 100 % local, aucune API cloud.
 
 🚧 En développement pour l'ASUS Agent Computer Challenge (catégorie Developer).
 
@@ -14,11 +14,11 @@ regpilot demo
 
 ## Structure
 
-- `regpilot/` — agent, outils, ingestion, RAG, compilation
-- `hal/` — HAL minimale + mocks SX1272 / BME280
-- `tests/` — tests C écrits à la main (jamais par l'agent)
-- `bench/` — tâches et résultats de benchmark
-- `docs/` — architecture, plan
+- `regpilot/` : agent, outils, ingestion, RAG, compilation
+- `hal/` : HAL minimale + mocks SX1272 / BME280
+- `tests/` : tests C écrits à la main (jamais par l'agent)
+- `bench/` : tâches et résultats de benchmark
+- `docs/` : architecture, plan
 
 ## Licence
 
