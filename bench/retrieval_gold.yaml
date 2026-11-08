@@ -1,0 +1,44 @@
+# Retrieval gold set: question -> pages where the answer is (any of them counts).
+# Used by bench/eval_retrieval.py (recall@k) — also part of the hardware study (citation accuracy).
+sx1272:
+  - q: "How is the RF carrier frequency computed from the frequency synthesizer step?"
+    pages: [94, 97]
+  - q: "Which registers hold the RF carrier frequency (RegFrfMsb, RegFrfMid, RegFrfLsb)?"
+    pages: [90, 94]
+  - q: "What is the address and value of the silicon version register RegVersion?"
+    pages: [92, 105]
+  - q: "How to switch the chip to LoRa mode and select sleep or standby in RegOpMode?"
+    pages: [90, 93, 107]
+  - q: "Output power and PA selection configuration"
+    pages: [82, 83, 94, 108]
+  - q: "Bandwidth, coding rate and header mode settings of the LoRa modem"
+    pages: [25, 27, 28, 111]
+  - q: "Which interrupt flags signal TxDone and RxDone and how to clear them?"
+    pages: [32, 38, 39, 109, 110]
+  - q: "Spreading factor configuration"
+    pages: [25, 112]
+  - q: "SPI access: wnr bit and burst read/write sequence"
+    pages: [76, 77]
+  - q: "How to write a packet into the FIFO before transmission in LoRa mode"
+    pages: [32, 38, 109]
+bme280:
+  - q: "What is the chip ID value and at which register address is it read?"
+    pages: [26, 27]
+  - q: "How to perform a soft reset of the sensor?"
+    pages: [26, 27]
+  - q: "Where are the humidity calibration parameters dig_H4 and dig_H5 stored?"
+    pages: [24]
+  - q: "Integer compensation formula for temperature (t_fine)"
+    pages: [25, 50]
+  - q: "Humidity oversampling register ctrl_hum and when changes take effect"
+    pages: [27, 28]
+  - q: "Temperature and pressure oversampling settings in ctrl_meas"
+    pages: [17, 18, 29]
+  - q: "Burst read of the raw pressure, temperature and humidity data registers"
+    pages: [23, 30, 31]
+  - q: "Standby time in normal mode"
+    pages: [16, 30]
+  - q: "Enable 3-wire SPI interface"
+    pages: [30, 34]
+  - q: "Forced mode measurement sequence"
+    pages: [14, 15]
