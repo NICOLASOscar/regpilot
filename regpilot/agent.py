@@ -28,6 +28,30 @@ MAX_FEEDBACK_CHARS = 2500
 RESEARCH_BUDGET = 6   # tool calls allowed before the first attempt
 FIX_BUDGET = 2        # extra tool calls allowed between two attempts
 KEEP_TOOL_RESULTS = 4
+NUM_PREDICT = 3500
+# Degeneration guard. Legitimate drivers contain long runs of near-identical lines
+# (dig_P1..dig_P9, #define tables), so digit-normalised similarity alone is not a loop.
+# A loop is either an exact chunk repeated 4+ times in a row, or 24+ consecutive lines
+# that differ only by digits, or one line where a digit-normalised chunk repeats 12+
+# times (run 2 degenerated into dig_P131 * (1 + (dig_P132 * ...).
+EXACT_LOOP = re.compile(r"(.{20,200}?)\1{3,}", re.S)
+NORM_RUN = 24
+INLINE_LOOP = re.compile(r"([^\n]{8,120}?)\1{11,}")  # same-line chunk x12, digits normalised
+
+
+def _looping(text: str) -> bool:
+    tail = text[-3000:]
+    if EXACT_LOOP.search(tail):
+        return True
+    if INLINE_LOOP.search(re.sub(r"\d+", "#", tail)):
+        return True
+    lines = [re.sub(r"\d+", "#", l.strip()) for l in tail.splitlines() if l.strip()]
+    run = 1
+    for a, b in zip(lines, lines[1:]):
+        run = run + 1 if a == b else 1
+        if run >= NORM_RUN:
+            return True
+    return False
 
 TOOLS = [
     {"type": "function", "function": {
@@ -51,14 +75,15 @@ strictly from the component datasheet, which you can only see through your tools
 Rules:
 - Look things up before writing: register addresses, bit fields, byte order, formulas.
   Never guess a register address — search for it.
-- All bus access goes through hal.h (hal_i2c_read / hal_i2c_write / hal_delay_ms).
-- Implement exactly the API in the provided header; include only "bme280.h", <stdint.h>,
-  <stddef.h>, <string.h>.
+- All bus access goes through hal.h (hal_i2c_read / hal_i2c_write / hal_spi_read /
+  hal_spi_write / hal_delay_ms). Use the bus type appropriate for the component.
+- Implement exactly the API in the provided header; include only the component header
+  (e.g. "bme280.h" or "sx1272.h"), <stdint.h>, <stddef.h>, <string.h>.
 - When you are ready, answer with the COMPLETE driver source file in ONE ```c block
   (no tool call in that message). The harness compiles it and runs hand-written tests,
   then sends you the results. Fix the code from the feedback and resend the full file.
-- Add a short comment citing the datasheet page for each register or formula you use.
-"""
+- Comments: one short line citing the datasheet page. NEVER copy formulas or tables into
+  comments; write the formulas directly as C code. Keep the file compact (about 200 lines)."""
 
 
 @dataclass
@@ -171,22 +196,41 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             messages.append({"role": "user", "content":
                 "Research budget used. Do not call tools. Write the COMPLETE driver now, "
                 "in one ```c block, using what you found."})
-        r = client.chat(model=cfg.model, messages=messages, tools=tools_now,
-                        options={"temperature": 0, "seed": 42, "num_ctx": cfg.num_ctx,
-                                 "num_predict": 4096})
+        content, calls, last, looped = "", [], None, False
+        for ch in client.chat(model=cfg.model, messages=messages, tools=tools_now, stream=True,
+                              options={"temperature": 0, "seed": 42, "num_ctx": cfg.num_ctx,
+                                       "num_predict": NUM_PREDICT, "repeat_penalty": 1.05,
+                                       "repeat_last_n": 128}):
+            last = ch
+            content += ch.message.content or ""
+            if ch.message.tool_calls:
+                calls.extend(ch.message.tool_calls)
+            if len(content) % 400 < len(ch.message.content or "") and _looping(content):
+                looped = True
+                break
         dt = time.perf_counter() - tl
-        msg = r.message
-        pe, ec = r.prompt_eval_count or 0, r.eval_count or 0
+        pe = (last.prompt_eval_count or 0) if last and not looped else 0
+        ec = (last.eval_count or 0) if last and not looped else len(content) // 3
         res.tokens_prompt += pe
         res.tokens_gen += ec
         res.llm_seconds += dt
-        gen_tps = ec / (r.eval_duration / 1e9) if r.eval_duration else 0
+        ed = (last.eval_duration or 0) if last and not looped else 0
+        gen_tps = ec / (ed / 1e9) if ed else (ec / dt if dt else 0)
+        msg = type("M", (), {"content": content, "tool_calls": calls})()
         log(turn=res.turns, kind="llm", seconds=round(dt, 2), prompt_tokens=pe, gen_tokens=ec,
-            gen_tps=round(gen_tps, 1), load_s=round((r.load_duration or 0) / 1e9, 2),
-            tool_calls=[tc.function.name for tc in (msg.tool_calls or [])],
-            content=(msg.content or "")[:4000])
+            gen_tps=round(gen_tps, 1), looped=looped,
+            load_s=round(((last.load_duration or 0) if last and not looped else 0) / 1e9, 2),
+            tool_calls=[tc.function.name for tc in calls], content=content[:4000])
         say(f"turn {res.turns}: {dt:5.1f}s  ctx {pe:5d} tok  gen {ec:4d} tok @ {gen_tps:4.1f} tok/s"
-            + (f"  -> {', '.join(tc.function.name for tc in msg.tool_calls)}" if msg.tool_calls else ""))
+            + (f"  -> {', '.join(tc.function.name for tc in calls)}" if calls else "")
+            + ("  [LOOP ABORTED]" if looped else ""))
+        if looped:
+            res.tool_calls["loop_aborts"] = res.tool_calls.get("loop_aborts", 0) + 1
+            messages.append({"role": "user", "content":
+                "Your previous answer was cut: you started repeating the same text in a loop. "
+                "Start again: write the COMPLETE driver in one ```c block, formulas as C code "
+                "only, no formulas in comments."})
+            continue
 
         entry = {"role": "assistant", "content": msg.content or ""}
         if msg.tool_calls:
