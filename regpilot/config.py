@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 
 import yaml
@@ -27,11 +28,23 @@ class Config:
         return p if p.is_absolute() else ROOT / p
 
 
+_ENV = {"REGPILOT_OLLAMA_HOST": ("ollama_host", str),
+        "REGPILOT_MODEL": ("model", str),
+        "REGPILOT_NUM_CTX": ("num_ctx", int)}
+
+
 def load_config(path: str | Path | None = None) -> Config:
+    """Load YAML config; REGPILOT_* env vars override it (per-platform bench runs)."""
+    path = path or os.environ.get("REGPILOT_CONFIG")
     candidates = [Path(path)] if path else [ROOT / "config.yaml", ROOT / "config.example.yaml"]
+    cfg = Config()
     for c in candidates:
         if c.exists():
             raw = yaml.safe_load(c.read_text()) or {}
             known = {k: v for k, v in raw.items() if k in Config.__dataclass_fields__}
-            return Config(**known)
-    return Config()
+            cfg = Config(**known)
+            break
+    for var, (attr, cast) in _ENV.items():
+        if os.environ.get(var):
+            setattr(cfg, attr, cast(os.environ[var]))
+    return cfg
