@@ -23,3 +23,7 @@ regpilot demo
 ## Licence
 
 MIT
+
+## Étude matérielle
+
+Voir [docs/hardware-study.pdf](docs/hardware-study.pdf) (source LaTeX : `docs/hardware-study.tex`, compilable avec `tectonic`).

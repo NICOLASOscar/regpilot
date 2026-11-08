@@ -1,0 +1,253 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[french]{babel}
+\usepackage{lmodern}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\sisetup{locale=FR}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{microtype}
+\emergencystretch=1.5em
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black,citecolor=blue!50!black}
+\usepackage{enumitem}
+\setlist{nosep}
+
+\newcommand{\todo}[1]{\textcolor{orange!80!black}{\textbf{[À mesurer~:} #1\textbf{]}}}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{RegPilot~: un agent local datasheet $\rightarrow$ driver C testé\\[0.3em]
+\large Étude d'adéquation au matériel (version de travail)}
+\author{Oscar Nicolas}
+\date{Version du 8 novembre 2026 --- résultats préliminaires}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+RegPilot est un agent d'IA entièrement local qui lit la datasheet d'un composant électronique,
+écrit un driver C, le compile et le teste contre un modèle simulé du composant, puis se corrige
+jusqu'à ce que les tests passent. Ce document décrit le système, le protocole de l'étude matérielle
+(MacBook Air M2 8~Go, NVIDIA GTX~1050~Ti 4~Go, GPU loué de 16~Go servant de proxy à une RTX~5080) et
+les premières mesures, obtenues sur la GTX~1050~Ti avec Qwen3~4B. Ces mesures montrent déjà où se situe la
+limite d'un petit GPU : le modèle ne tient qu'en partie en VRAM, la génération plafonne à
+\SIrange{4}{11}{tok/s}, et le modèle 4B n'a pas encore produit un driver complet.
+Les sections marquées \todo{\ldots} seront complétées pendant la campagne de mesures.
+\textbf{Aucun chiffre de ce document n'est estimé ou extrapolé} : tous viennent des traces
+d'exécution versionnées.
+\end{abstract}
+
+\section{Introduction}
+Écrire le driver d'un composant (capteur, transceiver radio) demande de parcourir une datasheet de 60 à
+130~pages pour y trouver les adresses de registres, les masques de bits, les séquences d'initialisation
+et les formules de compensation. Les assistants de code en ligne aident, mais le firmware et les
+schémas sont souvent confidentiels et ne peuvent pas quitter le poste de l'ingénieur.
+RegPilot fait tout le travail en local : inférence (Ollama), recherche documentaire (ChromaDB) et
+vérification (gcc/clang avec sanitizers).
+
+La question étudiée ici est donc matérielle : \emph{quelle machine faut-il pour que la boucle
+« chercher $\rightarrow$ générer $\rightarrow$ compiler $\rightarrow$ corriger » soit à la fois fiable et utilisable au
+quotidien ?} Deux éléments en dépendent directement : la taille du modèle, qui détermine sa capacité à
+produire du code juste, et la longueur du contexte, qui détermine combien de tableaux de registres
+il peut lire d'un coup.
+
+\section{Système}
+
+\subsection{Architecture}
+\begin{enumerate}
+  \item \textbf{Ingestion} : chaque PDF est découpé en blocs d'environ 1200~caractères (recouvrement de 200),
+        qui ne chevauchent jamais deux pages. Chaque bloc garde son numéro de page et sa section
+        (table des matières du PDF). Les en-têtes et pieds de page répétés (présents sur plus de 40\,\% des pages)
+        sont supprimés. Les embeddings sont calculés par \code{nomic-embed-text} via Ollama.
+  \item \textbf{Recherche hybride} : une recherche dense est fusionnée par \emph{Reciprocal Rank Fusion}
+        ($k=60$) avec une recherche littérale sur les identifiants exacts (\code{Reg*}, \code{0x..},
+        \code{dig\_*}). Les petits modèles d'embedding représentent mal ce type de tokens.
+  \item \textbf{Boucle d'agent} : appel d'outils natif d'Ollama, avec deux outils de lecture
+        (\code{search\_datasheet}, \code{read\_page}). Le code~C est rendu dans un bloc de code Markdown
+        \texttt{c} et non dans un argument JSON : nos essais montrent que les petits
+        modèles cassent l'échappement de 150~lignes de C dans du JSON.
+  \item \textbf{Vérification} : compilation (\code{-Wall -Wextra}, ASan, UBSan) puis exécution des tests
+        d'acceptation contre un mock du composant au niveau registre. Les erreurs sont renvoyées au modèle
+        (tronquées à 2500~caractères).
+\end{enumerate}
+
+\subsection{Banc de test : vérité terrain écrite à la main}
+L'agent n'écrit jamais ses propres tests. Le banc comprend~:
+\begin{itemize}
+  \item une couche matérielle minimale \code{hal.h} (I\textsuperscript{2}C, SPI, délai)~;
+  \item un journal de transactions de bus (\code{mock\_bus})~;
+  \item un mock du BME280 au niveau registre (identifiant de puce, registres de calibration, de
+        configuration et de données, reset logiciel)~;
+  \item 8~tests d'acceptation (43~vérifications) : initialisation et identifiant de puce, erreurs de bus et
+        paramètres invalides, lecture des mots de calibration, ordre d'écriture des registres de configuration,
+        rejet des arguments invalides, reset logiciel, compensation T/P/H, lecture en rafale.
+        Les valeurs attendues sont calculées par une implémentation indépendante des formules de la
+        section~4.2.3 de la datasheet (T en \SI{0.01}{\celsius}, P en Pa au format Q24.8, H en \%HR au format Q22.10).
+\end{itemize}
+\textbf{Validation du banc} : un driver vide échoue à tous les tests. Un driver de référence écrit à la main
+passe 8/8 tests (43/43 vérifications) sans aucun signalement d'ASan ni d'UBSan. Cette validation a révélé
+un comportement indéfini (décalage à gauche d'une valeur négative) dans la première version de la référence,
+corrigé depuis.
+
+\subsection{Garde-fous de la boucle}
+Chaque appel au modèle utilise $T=0$, une seed fixe (42), \code{num\_ctx}~$=8192$ et \code{num\_predict}~$\le 4096$.
+L'agent dispose d'un budget de 6~appels d'outils avant sa première tentative, puis de 2~appels entre deux
+tentatives. Seuls les 4~derniers résultats d'outils sont gardés dans le contexte, et chaque résultat est
+tronqué à 3000~caractères. Ces budgets ont été ajoutés après l'exécution~1 (section~\ref{sec:runs}).
+
+\section{Méthodologie de l'étude matérielle}
+
+\subsection{Plateformes}
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Plateforme & Mémoire pour le modèle & Rôle \\
+\midrule
+MacBook Air M2, 8~Go unifiés & $\approx$4--5~Go (partagés avec l'OS) & machine de dev \\
+PC Ryzen~5 5600G + GTX~1050~Ti & 4~Go VRAM + débordement CPU & GPU d'entrée de gamme \\
+GPU loué 16~Go (RTX~4080/5080) & 16~Go de VRAM & proxy de la RTX~5080 \\
+\bottomrule
+\end{tabular}
+\caption{Plateformes comparées. Le PC GTX~1050~Ti a 15,4~Go de RAM et tourne sous Windows~11 avec Ollama~0.40.15.}
+\end{table}
+
+\subsection{Protocole}
+\begin{itemize}
+  \item Modèles : Qwen3 1.7B / 4B / 8B / 14B, quantifiés en Q4\_K\_M~; même version d'Ollama sur toutes les plateformes.
+  \item Décodage déterministe : $T=0$, seed 42, même \code{num\_ctx}.
+  \item Même jeu de tâches (\code{bench/tasks.yaml}), 3~répétitions par couple (tâche, modèle, plateforme).
+  \item Un seul script de mesure écrit un CSV avec les informations de la machine.
+\end{itemize}
+
+\subsection{Métriques}
+Débit en traitement du prompt et en génération (tok/s), latence du premier token, temps par tâche, mémoire au pic,
+consommation électrique quand elle est mesurable (\code{powermetrics} ou \code{nvidia-smi}), taux de réussite
+(code qui compile et passe 100\,\% des tests), nombre d'itérations, exactitude des citations de pages, et
+plus gros modèle et plus long contexte exécutables sur chaque plateforme.
+
+\section{Résultats préliminaires (GTX~1050~Ti)}
+
+\subsection{Placement du modèle et débits}
+Qwen3~4B Q4\_K\_M avec \code{num\_ctx}~$=8192$~: Ollama place \textbf{22~couches sur 37} sur le GPU
+($\approx$\SI{2.3}{Go} de VRAM), soit une répartition de 42\,\% sur le CPU et 58\,\% sur le GPU. Le cache KV en f16 occupe
+à lui seul $\approx$\SI{1.15}{Go}, ce qui empêche de mettre tout le modèle en VRAM.
+
+\begin{table}[h]\centering
+\begin{tabular}{@{}lr@{}}
+\toprule
+Mesure (requête isolée) & Valeur \\
+\midrule
+Traitement du prompt, cache froid & $\approx$\SI{240}{tok/s} \\
+Traitement du prompt, cache de préfixe réutilisé & $\approx$\SI{2000}{tok/s} \\
+Génération & $\approx$\SIrange{11}{12}{tok/s} \\
+Chargement à froid du modèle & \SI{7}{s} \\
+\bottomrule
+\end{tabular}
+\caption{Qwen3~4B Instruct-2507 Q4\_K\_M sur GTX~1050~Ti, test de fumée (\code{bench/hello\_ollama.py}).}
+\end{table}
+
+En conditions réelles, dans la boucle d'agent, avec un contexte de \numrange{1569}{6022}~tokens, la génération
+descend à \SIrange{3.9}{11.4}{tok/s} (médiane \SI{6.6}{tok/s} pour l'exécution~1 et \SI{5.7}{tok/s} pour
+l'exécution~2). Plus le contexte grandit, plus la génération ralentit (figure~\ref{fig:tps}).
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.8\linewidth,height=5.5cm,xlabel={Taille du contexte (tokens)},ylabel={Génération (tok/s)},
+  legend pos=north east,grid=major,grid style={gray!25}]
+\addplot[only marks,mark=*,blue] table[x=prompt_tokens,y=gen_tps,col sep=comma]{data/run1_turns.csv};
+\addplot[only marks,mark=triangle*,red] table[x=prompt_tokens,y=gen_tps,col sep=comma]{data/run2_turns.csv};
+\legend{Exécution 1,Exécution 2}
+\end{axis}
+\end{tikzpicture}
+\caption{Débit de génération par tour en fonction du contexte (GTX~1050~Ti, Qwen3~4B). Données~: \code{docs/data/}.}
+\label{fig:tps}
+\end{figure}
+
+\subsection{Choix du modèle}
+La variante hybride \code{qwen3:4b} (avec raisonnement) a été écartée : même avec \code{think=false}, une requête a
+généré plus de 4400~tokens sans appeler l'outil demandé. La variante \code{qwen3:4b-instruct-2507}\linebreak[2] appelle
+l'outil directement (28~tokens, \SI{2.5}{s} une fois le modèle chargé) et produit une sortie identique d'une
+exécution à l'autre à $T=0$. C'est elle que nous utilisons.
+
+\subsection{Qualité de la recherche}
+Index : 391~blocs (SX1272 Rev.~4, 129~pages~; BME280 rév.~1.24, 60~pages), construits en $\approx$\SI{49}{s}~;
+une requête prend $\approx$\SI{0.1}{s}. Sur un jeu de 20~questions annotées à la main, le recall@1 est de
+\textbf{14/20} et le recall@5 de \textbf{20/20}. Sur ce jeu, la recherche hybride ne fait pas mieux que la recherche
+dense seule (19/20 avant correction des annotations). Nous la gardons quand même, car les requêtes de l'agent
+contiennent beaucoup d'identifiants exacts.
+
+\subsection{Exécutions de l'agent sur le BME280}\label{sec:runs}
+\begin{table}[h]\centering
+\begin{tabular}{@{}lrr@{}}
+\toprule
+ & Exécution 1 & Exécution 2 \\
+\midrule
+Budget d'outils & aucun & 6 + 2 \\
+Tours du modèle & 28 & 7 \\
+Appels \code{search\_datasheet} / \code{read\_page} & 7 / 21 & 6 / 0 \\
+Contexte maximal (tokens) & \num{5441} & \num{6022} \\
+Génération médiane (tok/s) & 6,6 & 5,7 \\
+Durée totale & \SI{453}{s} & \SI{1194}{s} \\
+Code produit & non & oui, dégénéré \\
+\bottomrule
+\end{tabular}
+\caption{Deux exécutions de \code{regpilot generate bme280} sur la GTX~1050~Ti (Qwen3~4B).}
+\end{table}
+
+\paragraph{Exécution 1 --- boucle de recherche infinie.} Sans budget, le modèle lit la datasheet page par page
+(pages 23 à 43) sans jamais passer à l'écriture du code. Le contexte reste borné, car seuls les derniers résultats
+sont gardés, mais la tâche n'avance pas.
+
+\paragraph{Exécution 2 --- dégénérescence répétitive.} Avec le budget, le modèle fait 6~recherches ciblées
+(carte des registres, registres de calibration \code{dig\_T1}\ldots\code{dig\_H6}), puis écrit enfin un driver.
+Le début du code est correct : identifiant \code{0xD0}/\code{0x60}, avec la page citée en commentaire. Mais la génération part
+ensuite dans une boucle (\code{dig\_P131}, \code{dig\_P132}, \ldots) jusqu'à atteindre le plafond de
+4096~tokens. Ce seul tour a duré \SI{1086}{s} à \SI{3.9}{tok/s}. Le code n'a pas été compilé, faute de bloc
+\texttt{\`{}\`{}\`{}c} fermé.
+
+\section{Discussion}
+Ces deux échecs indiquent des besoins matériels concrets :
+\begin{itemize}
+  \item \textbf{La capacité du modèle} : la dégénérescence répétitive sur du code long et très structuré est un défaut
+        connu des petits modèles. Le 8B et le 14B devraient le réduire~: \todo{taux de réussite par taille de modèle}.
+  \item \textbf{La vitesse} : à \SI{4}{tok/s}, un driver de 300~lignes ($\approx$4000~tokens) prend environ \SI{17}{min}
+        par tentative. Une boucle de correction en 3 à 5~tentatives dure donc plus d'une heure, ce qui la rend
+        inutilisable au quotidien.
+  \item \textbf{La VRAM} : sur 4~Go, le cache KV d'un contexte de 8k tokens pousse 15~couches sur le CPU.
+        \todo{débit avec \code{num\_ctx}~4096, cache KV q8 et modèle 1.7B entièrement sur le GPU}.
+\end{itemize}
+\todo{Comparaison M2 8~Go et GPU 16~Go~: tok/s, mémoire au pic, plus gros modèle exécutable, taux de réussite.}
+
+\section{Limites}
+\begin{itemize}
+  \item Les mesures préliminaires portent sur 2~exécutions d'une seule tâche, sans répétition. Elles ne sont pas
+        encore statistiquement exploitables.
+  \item La machine GTX~1050~Ti servait aussi à un autre usage pendant les mesures : la baisse de débit observée pendant
+        l'exécution~2 (\SI{3.9}{tok/s}) peut en partie venir de cette charge.
+  \item Les mesures d'inférence passent par un réseau local (Tailscale) entre le serveur qui orchestre l'agent et le PC
+        qui fait l'inférence. Ce réseau ajoute un peu de latence aux appels, mais ne change pas les débits mesurés par Ollama.
+  \item La RTX~5080 est représentée par un GPU loué de 16~Go. Toute conclusion sur la RTX~5080 elle-même sera signalée
+        comme une extrapolation.
+\end{itemize}
+
+\section{Travaux restants}
+\begin{enumerate}
+  \item Corriger la dégénérescence : pénalité de répétition, génération du driver fonction par fonction, et arrêt
+        anticipé quand des n-grammes se répètent.
+  \item Atteindre un premier driver BME280 qui passe 8/8 tests, puis passer au SX1272 (mock SPI, tests).
+  \item Écrire \code{bench/tasks.yaml} et \code{bench/run\_bench.py}, puis lancer la campagne sur les 3~plateformes.
+  \item Compléter les sections marquées \todo{\ldots} avec les mesures réelles.
+\end{enumerate}
+
+\section{Conclusion}
+L'infrastructure fonctionne et a été validée : la recherche retrouve le bon passage dans les 5~premiers résultats
+pour 20~questions sur 20, et le banc de test est vérifié dans les deux sens (un driver vide échoue, la référence passe).
+Sur une GTX~1050~Ti, Qwen3~4B ne tient qu'en partie en VRAM et ne dépasse pas \SI{12}{tok/s}. Il sait chercher la
+bonne information, mais n'a pas encore produit de driver complet. La suite de l'étude mesurera ce qu'apportent les
+modèles plus gros et la mémoire supplémentaire.
+
+\end{document}

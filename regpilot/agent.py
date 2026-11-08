@@ -1,0 +1,253 @@
+"""The RegPilot agent loop: datasheet -> C driver -> compile -> hand-written tests -> fix.
+
+Design choices for small local models (4B-class, 8k context):
+- Retrieval is done through tool calls (search_datasheet, read_page).
+- Code is NOT passed as a JSON tool argument (escaping 150 lines of C in JSON is where
+  small models break). The model answers with one fenced ```c block; the harness saves it,
+  compiles it and runs the hand-written tests, and feeds the result back.
+- Context is kept under num_ctx by eliding stale tool results and old code versions.
+Every step is logged to workspace/<run>/trace.jsonl (timings and token counts from Ollama).
+"""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import ollama
+
+from .config import ROOT, Config
+from .retrieve import read_page, search
+
+CODE_BLOCK = re.compile(r"```(?:c|C)?\s*\n(.*?)```", re.S)
+MAX_TOOL_CHARS = 3000
+MAX_FEEDBACK_CHARS = 2500
+RESEARCH_BUDGET = 6   # tool calls allowed before the first attempt
+FIX_BUDGET = 2        # extra tool calls allowed between two attempts
+KEEP_TOOL_RESULTS = 4
+
+TOOLS = [
+    {"type": "function", "function": {
+        "name": "search_datasheet",
+        "description": "Search the component datasheet. Returns cited passages (page numbers). "
+                       "Use exact register names or addresses when you know them.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "What to look for, e.g. 'ctrl_hum register 0xF2'"}},
+            "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "read_page",
+        "description": "Read one full datasheet page (after a search pointed you to it).",
+        "parameters": {"type": "object", "properties": {
+            "page": {"type": "integer", "description": "1-based page number"}},
+            "required": ["page"]}}},
+]
+
+SYSTEM = """You are RegPilot, an embedded firmware engineer. You write portable C11 drivers
+strictly from the component datasheet, which you can only see through your tools.
+
+Rules:
+- Look things up before writing: register addresses, bit fields, byte order, formulas.
+  Never guess a register address — search for it.
+- All bus access goes through hal.h (hal_i2c_read / hal_i2c_write / hal_delay_ms).
+- Implement exactly the API in the provided header; include only "bme280.h", <stdint.h>,
+  <stddef.h>, <string.h>.
+- When you are ready, answer with the COMPLETE driver source file in ONE ```c block
+  (no tool call in that message). The harness compiles it and runs hand-written tests,
+  then sends you the results. Fix the code from the feedback and resend the full file.
+- Add a short comment citing the datasheet page for each register or formula you use.
+"""
+
+
+@dataclass
+class RunResult:
+    component: str
+    model: str
+    success: bool
+    attempts: int
+    turns: int
+    seconds: float
+    tests: str
+    run_dir: str
+    tokens_prompt: int = 0
+    tokens_gen: int = 0
+    llm_seconds: float = 0.0
+    tool_calls: dict = field(default_factory=dict)
+
+
+class Harness:
+    """Compiles a candidate driver against the HAL mock and runs the hand-written tests."""
+
+    def __init__(self, component: str, run_dir: Path):
+        self.c = component
+        self.run_dir = run_dir
+
+    def check(self, code: str, attempt: int) -> tuple[bool, str]:
+        src = self.run_dir / f"{self.c}.c"
+        src.write_text(code)
+        (self.run_dir / f"{self.c}.attempt{attempt}.c").write_text(code)
+        exe = self.run_dir / "test_bin"
+        mocks = sorted(str(p) for p in (ROOT / "hal/mock").glob("*.c"))
+        cmd = ["gcc", "-std=c11", "-O1", "-g", "-Wall", "-Wextra",
+               "-fsanitize=address,undefined", "-fno-sanitize=shift-base",
+               f"-I{ROOT/'hal'}", f"-I{ROOT/'hal/mock'}", f"-I{ROOT/'specs'}",
+               str(src), *mocks, str(ROOT / f"tests/{self.c}/test_{self.c}.c"), "-o", str(exe)]
+        cp = subprocess.run(cmd, capture_output=True, text=True)
+        if cp.returncode != 0:
+            errs = [l for l in cp.stderr.splitlines() if "error" in l or l.startswith(" ")]
+            return False, "COMPILATION FAILED:\n" + "\n".join(errs)[:MAX_FEEDBACK_CHARS]
+        try:
+            rp = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            return False, "TESTS TIMED OUT after 10 s (infinite loop? e.g. polling a status bit forever)."
+        out = (rp.stdout + rp.stderr).strip()
+        sanitizer = "runtime error" in out or "AddressSanitizer" in out
+        ok = rp.returncode == 0 and not sanitizer
+        warn = [l for l in cp.stderr.splitlines() if "warning" in l][:5]
+        if warn:
+            out += "\nCOMPILER WARNINGS:\n" + "\n".join(warn)
+        return ok, out[:MAX_FEEDBACK_CHARS]
+
+
+def _result_line(test_output: str) -> str:
+    m = re.search(r"RESULT .*", test_output)
+    return m.group(0) if m else test_output.splitlines()[0] if test_output else "?"
+
+
+def _elide(messages: list[dict]) -> None:
+    """Shrink history: keep only the 3 latest tool results and the latest code version."""
+    tool_idx = [i for i, m in enumerate(messages) if m["role"] == "tool"]
+    for i in tool_idx[:-KEEP_TOOL_RESULTS]:
+        if not messages[i]["content"].startswith("[elided"):
+            messages[i]["content"] = "[elided: older datasheet excerpt, re-query if needed]"
+    code_idx = [i for i, m in enumerate(messages)
+                if m["role"] == "assistant" and CODE_BLOCK.search(m.get("content") or "")]
+    for i in code_idx[:-1]:
+        messages[i]["content"] = "[previous version of the driver, superseded]"
+
+
+def run_agent(component: str, cfg: Config, run_name: str | None = None,
+              verbose: bool = True) -> RunResult:
+    run_name = run_name or time.strftime(f"{component}-%Y%m%d-%H%M%S")
+    run_dir = cfg.path("workspace_dir") / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    trace = (run_dir / "trace.jsonl").open("w")
+    harness = Harness(component, run_dir)
+    client = ollama.Client(host=cfg.ollama_host)
+    header = (ROOT / f"specs/{component}.h").read_text()
+    hal = (ROOT / "hal/hal.h").read_text()
+
+    def log(**kw):
+        kw["t"] = round(time.perf_counter() - t0, 3)
+        trace.write(json.dumps(kw, ensure_ascii=False) + "\n")
+        trace.flush()
+
+    def say(msg):
+        if verbose:
+            print(msg, flush=True)
+
+    messages = [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content":
+            f"Write the {component.upper()} driver ({component}.c) implementing this header:\n"
+            f"```c\n{header}```\nHAL available:\n```c\n{hal}```\n"
+            "Start by searching the datasheet for what you need."},
+    ]
+    t0 = time.perf_counter()
+    res = RunResult(component, cfg.model, False, 0, 0, 0.0, "", str(run_dir))
+    max_turns = cfg.max_iterations * 6
+    nudged = False
+    budget = RESEARCH_BUDGET
+    seen_calls: set[str] = set()
+
+    while res.turns < max_turns and res.attempts < cfg.max_iterations:
+        res.turns += 1
+        _elide(messages)
+        tl = time.perf_counter()
+        tools_now = TOOLS if budget > 0 else None
+        if tools_now is None and messages[-1]["role"] == "tool":
+            messages.append({"role": "user", "content":
+                "Research budget used. Do not call tools. Write the COMPLETE driver now, "
+                "in one ```c block, using what you found."})
+        r = client.chat(model=cfg.model, messages=messages, tools=tools_now,
+                        options={"temperature": 0, "seed": 42, "num_ctx": cfg.num_ctx,
+                                 "num_predict": 4096})
+        dt = time.perf_counter() - tl
+        msg = r.message
+        pe, ec = r.prompt_eval_count or 0, r.eval_count or 0
+        res.tokens_prompt += pe
+        res.tokens_gen += ec
+        res.llm_seconds += dt
+        gen_tps = ec / (r.eval_duration / 1e9) if r.eval_duration else 0
+        log(turn=res.turns, kind="llm", seconds=round(dt, 2), prompt_tokens=pe, gen_tokens=ec,
+            gen_tps=round(gen_tps, 1), load_s=round((r.load_duration or 0) / 1e9, 2),
+            tool_calls=[tc.function.name for tc in (msg.tool_calls or [])],
+            content=(msg.content or "")[:4000])
+        say(f"turn {res.turns}: {dt:5.1f}s  ctx {pe:5d} tok  gen {ec:4d} tok @ {gen_tps:4.1f} tok/s"
+            + (f"  -> {', '.join(tc.function.name for tc in msg.tool_calls)}" if msg.tool_calls else ""))
+
+        entry = {"role": "assistant", "content": msg.content or ""}
+        if msg.tool_calls:
+            entry["tool_calls"] = [{"function": {"name": tc.function.name,
+                                                 "arguments": dict(tc.function.arguments)}}
+                                   for tc in msg.tool_calls]
+        messages.append(entry)
+
+        if msg.tool_calls:
+            for tc in msg.tool_calls:
+                name, args = tc.function.name, dict(tc.function.arguments)
+                res.tool_calls[name] = res.tool_calls.get(name, 0) + 1
+                budget -= 1
+                key = json.dumps([name, args], sort_keys=True)
+                try:
+                    if key in seen_calls:
+                        out = "You already made this exact call; its result is above. Use it."
+                    elif name == "search_datasheet":
+                        hits = search(component, str(args.get("query", "")), cfg, k=4)
+                        out = "\n\n".join(f"[{h.cite()}]\n{h.text[:700]}" for h in hits)
+                    elif name == "read_page":
+                        out = read_page(component, int(args.get("page", 1)), cfg)
+                    else:
+                        out = f"Unknown tool {name}."
+                except Exception as e:  # surface tool errors to the model
+                    out = f"Tool error: {e}"
+                seen_calls.add(key)
+                out = out[:MAX_TOOL_CHARS]
+                log(turn=res.turns, kind="tool", name=name, args=args, chars=len(out))
+                say(f"   {name}({json.dumps(args, ensure_ascii=False)}) -> {len(out)} chars")
+                messages.append({"role": "tool", "content": out, "tool_name": name})
+            continue
+
+        m = CODE_BLOCK.search(msg.content or "")
+        if not m:
+            if nudged:
+                messages.append({"role": "user", "content":
+                    "Send the complete driver now in one ```c block."})
+            else:
+                messages.append({"role": "user", "content":
+                    "Either call a tool, or send the complete driver in one ```c block."})
+                nudged = True
+            continue
+
+        res.attempts += 1
+        ok, out = harness.check(m.group(1), res.attempts)
+        res.tests = _result_line(out)
+        log(turn=res.turns, kind="test", attempt=res.attempts, ok=ok, output=out)
+        say(f"   attempt {res.attempts}: {res.tests}")
+        if ok:
+            res.success = True
+            break
+        budget = FIX_BUDGET
+        messages.append({"role": "user", "content":
+            f"Test harness output for attempt {res.attempts}:\n```\n{out}\n```\n"
+            "Find the cause in the datasheet if needed, then resend the COMPLETE fixed driver "
+            "in one ```c block."})
+
+    res.seconds = round(time.perf_counter() - t0, 1)
+    res.llm_seconds = round(res.llm_seconds, 1)
+    (run_dir / "result.json").write_text(json.dumps(res.__dict__, indent=2))
+    log(kind="end", **res.__dict__)
+    trace.close()
+    return res

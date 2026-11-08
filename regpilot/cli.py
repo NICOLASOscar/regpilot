@@ -36,5 +36,22 @@ def page(component: str, number: int):
     typer.echo(read_page(component, number, load_config()))
 
 
+@app.command()
+def generate(component: str, model: str = typer.Option(None, help="Override the Ollama model"),
+             iterations: int = typer.Option(None, help="Max compile/test attempts")):
+    """Run the agent: datasheet -> driver -> compile -> tests -> fix."""
+    from .agent import run_agent
+    cfg = load_config()
+    if model:
+        cfg.model = model
+    if iterations:
+        cfg.max_iterations = iterations
+    r = run_agent(component, cfg)
+    typer.echo(f"\n{'SUCCESS' if r.success else 'FAILED'}: {r.tests} | {r.attempts} attempt(s), "
+               f"{r.turns} turns, {r.seconds}s total ({r.llm_seconds}s LLM), "
+               f"{r.tokens_gen} tokens generated | tools {r.tool_calls}\n-> {r.run_dir}")
+    raise typer.Exit(0 if r.success else 1)
+
+
 if __name__ == "__main__":
     app()
