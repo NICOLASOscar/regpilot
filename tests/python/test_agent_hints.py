@@ -148,3 +148,35 @@ def test_undeclared_constants_mapped_to_header_defines():
 def test_undeclared_hint_uses_spec_header():
     err = "x.c:126:12: error: ‘REG_MODEM_CONFIG_3’ undeclared (first use in this function)\n"
     assert "REG_MODEM_CONFIG_3 -> SX1272_REG_MODEM_CONFIG3" in _stall_hints(err, "sx1272")
+
+
+HANGING = """#include "sx1272.h"
+#define REG_IRQ_FLAGS1 0x3E
+int sx1272_rx(sx1272_dev_t *dev, sx1272_rx_t *rx) {
+    uint8_t irq;
+    while (1) {
+        if (rd(REG_IRQ_FLAGS1, &irq) != 0) return -1;
+        if (irq & 0x40) break;
+    }
+    return 0;
+}
+"""
+
+
+def test_timeout_names_hung_test_loop_and_header_register():
+    from regpilot.agent import _contract, _failing_contract, _result_line, _timeout_report, ROOT
+    partial = "[PASS] init_ok_and_chip_id\n[PASS] init_bus_error_and_params\n"
+    out = _timeout_report(partial, HANGING, "sx1272")
+    assert _result_line(out) == "[HANG] soft_reset: TESTS TIMED OUT after 10 s"
+    assert "sx1272_rx() at sx1272.c:5: while (1)" in out
+    assert "REG_IRQ_FLAGS1 -> SX1272_REG_IRQ_FLAGS" in out
+    assert out.rstrip().endswith("[PASS] init_bus_error_and_params")
+    contract = _contract((ROOT / "specs/sx1272.h").read_text(), "sx1272")
+    assert "- sx1272_soft_reset:" in _failing_contract(out, contract, "sx1272")
+
+
+def test_timeout_without_loops_or_output_stays_generic():
+    from regpilot.agent import _timeout_report
+    out = _timeout_report("", "int sx1272_init(sx1272_dev_t *d) { return 0; }\n", "sx1272")
+    assert out.startswith("[HANG] init_ok_and_chip_id:")
+    assert "Unbounded loops" not in out and "before the hang" not in out

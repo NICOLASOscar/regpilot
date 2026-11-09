@@ -196,8 +196,9 @@ class Harness:
             return False, (msg + "\n".join(errs))[:MAX_FEEDBACK_CHARS]
         try:
             rp = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
-        except subprocess.TimeoutExpired:
-            return False, "TESTS TIMED OUT after 10 s (infinite loop? e.g. polling a status bit forever).\n" + inc_note
+        except subprocess.TimeoutExpired as e:
+            partial = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            return False, (_timeout_report(partial, code, self.c) + inc_note)[:MAX_FEEDBACK_CHARS]
         out = (rp.stdout + rp.stderr).strip()
         sanitizer = "runtime error" in out or "AddressSanitizer" in out
         ok = rp.returncode == 0 and not sanitizer
@@ -260,7 +261,7 @@ def _checklist(contract: dict[str, str], component: str) -> str:
 def _failing_contract(test_output: str, contract: dict[str, str], component: str, limit: int = 4) -> str:
     """Contract lines of the functions whose tests fail (test name starts with the function name)."""
     names = []
-    for t in re.findall(r"\[(?:CRASH|FAIL)\] (\w+)", test_output):
+    for t in re.findall(r"\[(?:CRASH|HANG|FAIL)\] (\w+)", test_output):
         cands = [n for n in contract if t == n or t.startswith(n + "_")]
         if cands:
             n = max(cands, key=len)
@@ -551,8 +552,43 @@ def _crash_report(out: str, component: str) -> str:
     return msg + (("Test output before the crash:\n" + before) if before else "")
 
 
+_UNBOUNDED = re.compile(r"\bwhile\s*\(\s*(?:1|true)\s*\)|\bfor\s*\(\s*;\s*;\s*\)")
+_READ_ARG = re.compile(r"\b(?:rd|hal_\w+_read)\s*\(\s*(?:[\w>\-.]+\s*,\s*)?([A-Za-z_]\w*)\s*[,)]")
+
+
+def _timeout_report(partial: str, code: str, component: str) -> str:
+    """A bare "timed out" cost whole attempts: the model could not tell which function
+    hung. Name the test that never returned (the one after the last [PASS]/[FAIL] line,
+    in the order of the test table), the driver's unbounded loops, and the header
+    constants for the registers those functions read under invented names."""
+    tf = ROOT / f"tests/{component}/test_{component}.c"
+    order = re.findall(r'\{\s*"(\w+)"\s*,\s*test_\w+\s*\}', tf.read_text()) if tf.exists() else []
+    done = set(re.findall(r"^\[(?:PASS|FAIL)\] (\w+)", partial, re.M))
+    hung = next((t for t in order if t not in done), None)
+    msg = (f"[HANG] {hung}: TESTS TIMED OUT after 10 s, the program never returned from this "
+           "test; the tests after it did not run.\n" if hung else
+           "TESTS TIMED OUT after 10 s (infinite loop? e.g. polling a status bit forever).\n")
+    loops, read = [], []
+    for name, body in _func_defs(code).items():
+        for m in _UNBOUNDED.finditer(body):
+            line = code[:code.find(body) + m.start()].count("\n") + 1
+            loops.append(f"  {name}() at {component}.c:{line}: {m.group(0)}")
+            read += [r for r in _READ_ARG.findall(body) if r not in read]
+    if loops:
+        msg += "Unbounded loops in your driver (they spin forever if the awaited bit never appears):\n" + "\n".join(loops) + "\n"
+    msg += ("A status bit that never appears means you read the wrong register or bit: use the "
+            "header's register and bit constants. Bound every wait with a retry counter and return "
+            "an error code when it runs out; never write while (1).\n")
+    header = ROOT / f"specs/{component}.h"
+    own = set(re.findall(r"^\s*#\s*define\s+(\w+)", code, re.M))
+    renames = _header_names_for([r for r in read if r in own], header.read_text() if header.exists() else "")
+    if renames:
+        msg += "Registers those functions read through your own #defines; the header's names are:\n" + "\n".join(renames) + "\n"
+    return msg + (("Test output before the hang:\n" + partial.strip() + "\n") if partial.strip() else "")
+
+
 def _result_line(test_output: str) -> str:
-    c = re.search(r"^\[CRASH\] .*?:[^,\n]*", test_output, re.M)
+    c = re.search(r"^\[(?:CRASH|HANG)\] .*?:[^,\n]*", test_output, re.M)
     if c:
         return c.group(0)
     m = re.search(r"RESULT .*", test_output)
