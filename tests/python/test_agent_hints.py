@@ -180,3 +180,17 @@ def test_timeout_without_loops_or_output_stays_generic():
     out = _timeout_report("", "int sx1272_init(sx1272_dev_t *d) { return 0; }\n", "sx1272")
     assert out.startswith("[HANG] init_ok_and_chip_id:")
     assert "Unbounded loops" not in out and "before the hang" not in out
+
+
+def test_implicit_function_mapped_to_real_api():
+    err = ("x.c:61:5: error: implicit declaration of function ‘sx1272_delay_ms’ [-Wimplicit-function-declaration]\n"
+           "x.c:141:31: error: implicit declaration of function ‘malloc’ [-Wimplicit-function-declaration]\n"
+           "x.c:9:5: error: implicit declaration of function ‘memcpy’ [-Wimplicit-function-declaration]\n"
+           "x.c:12:5: error: implicit declaration of function ‘my_helper’ [-Wimplicit-function-declaration]\n"
+           "x.c:13:5: error: implicit declaration of function ‘hal_i2c_write’ [-Wimplicit-function-declaration]\n")
+    hints = _stall_hints(err, "sx1272")
+    assert "sx1272_delay_ms does not exist: call hal_delay_ms instead: void hal_delay_ms(uint32_t ms);" in hints
+    assert "malloc: no heap" in hints
+    assert "memcpy: add #include <string.h>" in hints
+    assert "my_helper is not in the header or hal.h" in hints
+    assert "hal_i2c_write: this part is on SPI" in hints

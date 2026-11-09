@@ -489,6 +489,47 @@ def _header_names_for(names: list[str], header: str) -> list[str]:
     return out
 
 
+_STRING_H = {"memcpy", "memset", "memcmp", "memmove", "strlen", "strcmp", "strncmp", "strcpy", "strncpy"}
+_HEAP = {"malloc", "calloc", "realloc", "free"}
+_STDIO = {"printf", "fprintf", "sprintf", "snprintf", "puts", "putchar"}
+
+
+def _implicit_func_hints(names: list[str], component: str) -> list[str]:
+    """One fix per undeclared function: small models invent wrappers (foo_delay_ms) or drop
+    the helper they defined last time, and a generic "use the API" line does not tell them
+    which real function to call. Matched without the component/hal prefixes against the
+    header and the HAL of the component's bus."""
+    bus = BUS.get(component, "I2C").lower()
+    other = "i2c" if bus == "spi" else "spi"
+    api = {n: p for n, p in {**_header_protos(ROOT / "hal/hal.h"),
+                             **_header_protos(ROOT / f"specs/{component}.h")}.items()
+           if not n.startswith(f"hal_{other}_")}
+
+    def core(n: str) -> str:
+        return re.sub(rf"^(?:{re.escape(component)}_|hal_(?:{bus}_)?)", "", n.lower()) if component else n.lower()
+
+    by_core = {core(n): n for n in api}
+    out = []
+    for n in names:
+        if n in _STRING_H:
+            out.append(f"  {n}: add #include <string.h> at the top of the file.")
+        elif n in _HEAP:
+            out.append(f"  {n}: no heap in a driver; use a local array (uint8_t buf[N]) instead.")
+        elif n in _STDIO:
+            out.append(f"  {n}: a driver does not print; delete the call.")
+        elif n.startswith(f"hal_{other}_"):
+            out.append(f"  {n}: this part is on {bus.upper()}, use wr()/rd() or hal_{bus}_write/hal_{bus}_read.")
+        else:
+            hit = by_core.get(core(n)) or next(iter(
+                by_core[k] for k in difflib.get_close_matches(core(n), by_core, n=1, cutoff=0.75)), None)
+            if hit:
+                out.append(f"  {n} does not exist: call {hit} instead: {api[hit]}")
+            else:
+                out.append(f"  {n} is not in the header or hal.h: if it is your own helper, define it "
+                           "(static) ABOVE its first use in this same file; otherwise remove the call.")
+    return out
+
+
 def _stall_hints(test_output: str, component: str = "") -> str:
     """Targeted reminders built from the compiler errors the model keeps ignoring."""
     hints = _member_hints(test_output, component)
@@ -512,8 +553,10 @@ def _stall_hints(test_output: str, component: str = "") -> str:
                      + _byte_helpers(component))
     if "conflicting types" in test_output:
         hints.append("A function signature differs from the header: copy the prototypes exactly.")
-    if "implicit declaration" in test_output:
-        hints.append("You call functions that are not declared: use only the header and hal.h API.")
+    implicit = sorted(set(re.findall(r"implicit declaration of function [‘'](\w+)[’']", test_output)))
+    if implicit:
+        hints.append("You call functions that are not declared anywhere: use only the header and "
+                     "hal.h API.\n" + "\n".join(_implicit_func_hints(implicit, component)))
     if "too few arguments" in test_output or "too many arguments" in test_output:
         hints.append("Check the argument count against the prototypes in hal.h and the header.")
     return "\n".join(f"- {h}" for h in hints)
