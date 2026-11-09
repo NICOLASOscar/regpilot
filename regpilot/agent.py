@@ -152,7 +152,7 @@ class Harness:
                 msg += ("LINK ERROR: these functions declared in the header are NOT defined in your file: "
                         + ", ".join(missing) + ". You must implement every function of the header.\n")
             conflicts = sorted(set(re.findall(r"conflicting types for [‘'](\w+)[’']", cp.stderr)))
-            protos = _header_protos(ROOT / f"specs/{self.c}.h")
+            protos = {**_header_protos(ROOT / "hal/hal.h"), **_header_protos(ROOT / f"specs/{self.c}.h")}
             fix = [protos[n] for n in conflicts if n in protos]
             if fix:
                 msg += ("SIGNATURE MISMATCH: your definition differs from the header. "
