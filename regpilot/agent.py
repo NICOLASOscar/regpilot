@@ -211,6 +211,38 @@ def _byte_helpers(component: str) -> str:
             "static int rd(uint8_t addr, uint8_t reg, uint8_t *v) { return hal_i2c_read(addr, reg, v, 1); }\n")
 
 
+def _contract(header: str, component: str) -> dict[str, str]:
+    """Function short name -> its doc comment in the header (the human-written behaviour
+    contract). Small models skim the header; restating it per function, as a checklist and
+    next to each failing test, is what makes them follow the required sequence."""
+    out = {}
+    pat = re.compile(r"/\*((?:(?!\*/).)*)\*/[ \t]*\n[ \t]*[\w \t\*]+?\b"
+                     + re.escape(component) + r"_(\w+)\s*\(", re.S)
+    for m in pat.finditer(header):
+        doc = re.sub(r"\s*\n\s*\*\s?", " ", m.group(1)).strip(" *")
+        out[m.group(2)] = re.sub(r"\s+", " ", doc)
+    return out
+
+
+def _checklist(contract: dict[str, str], component: str) -> str:
+    return "".join(f"- {component}_{n}: {d}\n" for n, d in contract.items())
+
+
+def _failing_contract(test_output: str, contract: dict[str, str], component: str, limit: int = 4) -> str:
+    """Contract lines of the functions whose tests fail (test name starts with the function name)."""
+    names = []
+    for t in re.findall(r"\[FAIL\] (\w+)", test_output):
+        cands = [n for n in contract if t == n or t.startswith(n + "_")]
+        if cands:
+            n = max(cands, key=len)
+            if n not in names:
+                names.append(n)
+    if not names:
+        return ""
+    return ("REQUIRED BEHAVIOUR of the failing functions (from the header; implement every step, in order):\n"
+            + "".join(f"- {component}_{n}: {contract[n]}\n" for n in names[:limit]))
+
+
 def _hal_for_bus(hal: str, bus: str) -> str:
     """Show the model only the HAL functions of its bus: with both visible, small models
     fall back to the I2C pattern even for SPI parts."""
@@ -326,6 +358,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     client = ollama.Client(host=cfg.ollama_host)
     header = (ROOT / f"specs/{component}.h").read_text()
     hal = _hal_for_bus((ROOT / "hal/hal.h").read_text(), BUS.get(component, "I2C"))
+    contract = _contract(header, component)
 
     def log(**kw):
         kw["t"] = round(time.perf_counter() - t0, 3)
@@ -347,6 +380,8 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             "For single-byte register access call these helpers; the harness already provides them, "
             "do NOT redefine them (never write &CONSTANT):\n"
             f"```c\n{_byte_helpers(component)}```\n"
+            "IMPLEMENTATION CHECKLIST: each function must do exactly what its header comment says, "
+            "every step, in that order:\n" + _checklist(contract, component) +
             "Start by searching the datasheet for what you need."},
     ]
     t0 = time.perf_counter()
@@ -490,6 +525,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         budget = FIX_BUDGET
         messages.append({"role": "user", "content":
             f"Test harness output for attempt {res.attempts}:\n```\n{out}\n```\n"
+            + _failing_contract(out, contract, component) +
             "Find the cause in the datasheet if needed, then resend the COMPLETE fixed driver "
             "in one ```c block."})
 
