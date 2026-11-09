@@ -144,6 +144,32 @@ class Harness:
         return ok, out[:MAX_FEEDBACK_CHARS]
 
 
+def _code_sig(code: str) -> str:
+    """Code with comments and whitespace removed: equal sigs = same submission."""
+    code = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
+    code = re.sub(r"//[^\n]*", "", code)
+    return re.sub(r"\s+", "", code)
+
+
+def _stall_hints(test_output: str) -> str:
+    """Targeted reminders built from the compiler errors the model keeps ignoring."""
+    hints = []
+    undeclared = sorted(set(re.findall(r"[‘'](\w+)[’'] undeclared", test_output)))
+    if undeclared:
+        hints.append(f"These names do NOT exist anywhere: {', '.join(undeclared)}. "
+                     "Use only names declared in the header (re-read it above).")
+    if "lvalue required as unary" in test_output:
+        hints.append("You take the address of an expression (e.g. &(x >> 8) or &MACRO). "
+                     "Store the value in a uint8_t variable first and pass &variable.")
+    if "conflicting types" in test_output:
+        hints.append("A function signature differs from the header: copy the prototypes exactly.")
+    if "implicit declaration" in test_output:
+        hints.append("You call functions that are not declared: use only the header and hal.h API.")
+    if "too few arguments" in test_output or "too many arguments" in test_output:
+        hints.append("Check the argument count against the prototypes in hal.h and the header.")
+    return "\n".join(f"- {h}" for h in hints)
+
+
 def _result_line(test_output: str) -> str:
     m = re.search(r"RESULT .*", test_output)
     return m.group(0) if m else test_output.splitlines()[0] if test_output else "?"
@@ -163,9 +189,21 @@ def _elide(messages: list[dict]) -> None:
 
 def run_agent(component: str, cfg: Config, run_name: str | None = None,
               verbose: bool = True) -> RunResult:
-    run_name = run_name or time.strftime(f"{component}-%Y%m%d-%H%M%S")
-    run_dir = cfg.path("workspace_dir") / run_name
-    run_dir.mkdir(parents=True, exist_ok=True)
+    # Unique per run: host tag + timestamp, and never reuse an existing dir (two
+    # runs launched the same second on two machines once shared one dir/trace).
+    host = re.sub(r"\W+", "_", re.sub(r"^https?://|:\d+$", "", str(cfg.ollama_host)))
+    base = run_name or time.strftime(f"{component}-%Y%m%d-%H%M%S-{host}")
+    root = cfg.path("workspace_dir")
+    root.mkdir(parents=True, exist_ok=True)
+    run_name, n = base, 1
+    while True:
+        run_dir = root / run_name
+        try:
+            run_dir.mkdir()
+            break
+        except FileExistsError:
+            n += 1
+            run_name = f"{base}-{n}"
     trace = (run_dir / "trace.jsonl").open("w")
     harness = Harness(component, run_dir)
     client = ollama.Client(host=cfg.ollama_host)
@@ -198,6 +236,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     budget = RESEARCH_BUDGET
     seen_calls: set[str] = set()
     prev_truncated = ""
+    prev_sig, prev_out, stalls = "", "", 0
 
     while res.turns < max_turns and res.attempts < cfg.max_iterations:
         res.turns += 1
@@ -302,8 +341,26 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 nudged = True
             continue
 
+        sig = _code_sig(m.group(1))
+        if sig == prev_sig:
+            # Same code as last attempt (comments aside): at temperature 0 the model is
+            # stuck. Warn once with targeted hints, abort if it resends it again.
+            stalls += 1
+            res.tool_calls["stalls"] = stalls
+            if stalls >= 2:
+                say("   same code resent again after warning -> aborting run (stalled)")
+                break
+            say("   same code as previous attempt -> not re-tested, warning model")
+            messages.append({"role": "user", "content":
+                "You resent the SAME code as your previous attempt (only comments changed), "
+                "so it fails with the SAME errors. You must change the code itself.\n"
+                + (_stall_hints(prev_out) or "- Read each compiler error and fix that exact line.")
+                + "\nResend the COMPLETE fixed driver in one ```c block."})
+            continue
+        prev_sig = sig
         res.attempts += 1
         ok, out = harness.check(m.group(1), res.attempts)
+        prev_out = out
         res.tests = _result_line(out)
         log(turn=res.turns, kind="test", attempt=res.attempts, ok=ok, output=out)
         say(f"   attempt {res.attempts}: {res.tests}")
