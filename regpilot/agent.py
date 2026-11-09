@@ -372,6 +372,50 @@ def _restore_missing(code: str, prev: str, api: list[str]) -> tuple[str, list[st
     return code.rstrip() + "\n\n/* restored by the harness from your previous attempt */\n" + block + "\n", dropped
 
 
+_SIG_HEAD = re.compile(r"^([A-Za-z_][\w \t\*]*?)\b(\w+)\s*\(([^;{()]*)\)(\s*[{;])", re.M)
+
+
+def _split_param(p: str) -> tuple[str, str, bool] | None:
+    """'const uint8_t *data' -> (type text, name, is_pointer); None if unnamed/unparsable."""
+    m = re.fullmatch(r"(.*?[\w\*])\s*\b([A-Za-z_]\w*)\s*((?:\[[^\]]*\]\s*)*)", p.strip(), re.S)
+    if not m or not re.search(r"\w", m.group(1)):
+        return None
+    return m.group(1).strip(), m.group(2), "*" in m.group(1) or bool(m.group(3))
+
+
+def _fix_signatures(code: str, protos: dict[str, str]) -> tuple[str, list[str]]:
+    """Small models keep re-typing header functions (int vs uint8_t, a made-up status
+    typedef, `static`): each costs a whole compile attempt on "conflicting types".
+    When a definition has the header's parameter count and the same pointer/void shape,
+    rewrite its head to the header prototype, keeping the model's parameter names.
+    Real shape differences (missing parameter, value vs pointer) stay the model's job."""
+    fixed = []
+
+    def repl(m: re.Match) -> str:
+        name, pre, args = m.group(2), m.group(1), m.group(3)
+        proto = protos.get(name)
+        if not proto or {"return", "else"} & set(pre.split()):
+            return m.group(0)
+        pm = re.fullmatch(r"(.*?)\b" + name + r"\s*\((.*)\)\s*;", proto)
+        ret, hargs = pm.group(1).strip(), pm.group(2).strip()
+        hp = [] if hargs in ("", "void") else [_split_param(a) for a in hargs.split(",")]
+        mp = [] if args.strip() in ("", "void") else [_split_param(a) for a in args.split(",")]
+        mret = re.sub(r"\b(static|inline|extern)\b", "", pre).strip()
+        if (len(hp) != len(mp) or None in hp or None in mp or not mret
+                or ("*" in ret) != ("*" in mret) or (ret == "void") != (mret == "void")
+                or any(h[2] != p[2] for h, p in zip(hp, mp))):
+            return m.group(0)
+        head = f"{ret} {name}(" + (", ".join(
+            f"{h[0]}{'' if h[0].endswith('*') else ' '}{p[1]}" for h, p in zip(hp, mp)) or "void") + ")"
+        if _code_sig(head) == _code_sig(m.group(0)[:-len(m.group(4))]):
+            return m.group(0)
+        fixed.append(name)
+        return head + m.group(4)
+
+    code = _SIG_HEAD.sub(repl, code)
+    return code, sorted(set(fixed))
+
+
 def _struct_members(header: str, type_name: str) -> list[str]:
     """Field names of `typedef struct {...} type_name;` (or `struct type_name {...}`) in a header."""
     txt = re.sub(r"/\*.*?\*/", "", header, flags=re.S)
@@ -502,7 +546,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     prev_truncated = ""
     prev_sig, prev_out, stalls = "", "", 0
     prev_code = ""
-    api = list(_header_protos(ROOT / f"specs/{component}.h"))
+    api = _header_protos(ROOT / f"specs/{component}.h")
 
     while res.turns < max_turns and res.attempts < cfg.max_iterations:
         res.turns += 1
@@ -607,8 +651,9 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 nudged = True
             continue
 
-        code, restored = _restore_missing(m.group(1), prev_code, api)
-        if restored:
+        code, restored = _restore_missing(m.group(1), prev_code, list(api))
+        code, retyped = _fix_signatures(code, api)
+        if restored or retyped:
             # keep the history showing the complete file, so the next answer starts from it
             entry["content"] = entry["content"][:m.start(1)] + code + entry["content"][m.end(1):]
         sig = _code_sig(code)
@@ -635,6 +680,11 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             out = (head + "\nNOTE: your answer left out " + ", ".join(restored) + "; the harness "
                    "kept your previous version of them (end of the file). Always resend the "
                    "COMPLETE file with every function of the header.\n" + rest)[:MAX_FEEDBACK_CHARS]
+        if retyped:
+            head, _, rest = out.partition("\n")
+            out = (head + "\nNOTE: the harness changed the return/parameter types of "
+                   + ", ".join(retyped) + " to the exact header prototypes (your parameter names "
+                   "kept). Copy the header prototypes exactly.\n" + rest)[:MAX_FEEDBACK_CHARS]
         prev_out = out
         res.tests = _result_line(out)
         log(turn=res.turns, kind="test", attempt=res.attempts, ok=ok, output=out)

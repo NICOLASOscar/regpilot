@@ -64,3 +64,31 @@ def test_restore_dropped_functions_with_their_deps():
     assert "helper" in defs and "#define REG_A 0x01" in code and "REG_B" not in code
     assert "wr(" in code and "static int wr" not in code
     assert _restore_missing(PREV, PREV, ["foo_init", "foo_read"]) == (PREV, [])
+
+
+PROTOS = {
+    "foo_set": "int foo_set(foo_dev_t *dev, uint8_t mode);",
+    "foo_tx": "int foo_tx(foo_dev_t *dev, const uint8_t *data, uint8_t len);",
+    "foo_irq": "uint8_t foo_irq(foo_dev_t *dev);",
+}
+
+
+def test_fix_signatures_retypes_same_shape_keeps_names():
+    from regpilot.agent import _fix_signatures
+    code = ("foo_status_t foo_set(foo_dev_t* d, int m) {\n    return foo_tx(d, 0, m);\n}\n"
+            "static int foo_irq(foo_dev_t *dev);\n"
+            "int foo_tx(foo_dev_t *dev, uint8_t *buf,\n           int n) { return 0; }\n")
+    out, fixed = _fix_signatures(code, PROTOS)
+    assert fixed == ["foo_irq", "foo_set", "foo_tx"]
+    assert "int foo_set(foo_dev_t *d, uint8_t m) {\n    return foo_tx(d, 0, m);" in out
+    assert "uint8_t foo_irq(foo_dev_t *dev);" in out
+    assert "int foo_tx(foo_dev_t *dev, const uint8_t *buf, uint8_t n) {" in out
+
+
+def test_fix_signatures_leaves_real_shape_differences_to_the_model():
+    from regpilot.agent import _fix_signatures
+    code = ("void foo_irq(foo_dev_t *dev) { }\n"          # void vs value return
+            "int foo_set(foo_dev_t *dev) { return 0; }\n"  # missing parameter
+            "int foo_tx(foo_dev_t *dev, uint8_t d, uint8_t len) { return 0; }\n"  # value vs pointer
+            "int foo_set(foo_dev_t *dev, uint8_t mode);\n")  # already exact
+    assert _fix_signatures(code, PROTOS) == (code, [])
