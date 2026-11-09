@@ -157,7 +157,7 @@ class Harness:
             if fix:
                 msg += ("SIGNATURE MISMATCH: your definition differs from the header. "
                         "Use EXACTLY these return types and parameters:\n" + "\n".join(fix) + "\n")
-            hints = _stall_hints(cp.stderr)
+            hints = _stall_hints(cp.stderr, self.c)
             if hints:
                 msg += "HINTS:\n" + hints + "\n"
             return False, (msg + "\n".join(errs))[:MAX_FEEDBACK_CHARS]
@@ -197,7 +197,16 @@ def _code_sig(code: str) -> str:
     return re.sub(r"\s+", "", code)
 
 
-def _stall_hints(test_output: str) -> str:
+def _byte_helpers(component: str) -> str:
+    """Copy-paste single-byte register helpers: small models keep writing &CONST / &(x>>8)."""
+    if BUS.get(component) == "SPI":
+        return ("static int wr(uint8_t reg, uint8_t v) { return hal_spi_write(reg, &v, 1); }\n"
+                "static int rd(uint8_t reg, uint8_t *v) { return hal_spi_read(reg, v, 1); }\n")
+    return ("static int wr(uint8_t addr, uint8_t reg, uint8_t v) { return hal_i2c_write(addr, reg, &v, 1); }\n"
+            "static int rd(uint8_t addr, uint8_t reg, uint8_t *v) { return hal_i2c_read(addr, reg, v, 1); }\n")
+
+
+def _stall_hints(test_output: str, component: str = "") -> str:
     """Targeted reminders built from the compiler errors the model keeps ignoring."""
     hints = []
     undeclared = sorted(set(re.findall(r"[‘'](\w+)[’'] undeclared", test_output)))
@@ -205,8 +214,10 @@ def _stall_hints(test_output: str) -> str:
         hints.append(f"These names do NOT exist anywhere: {', '.join(undeclared)}. "
                      "Use only names declared in the header (re-read it above).")
     if "lvalue required as unary" in test_output:
-        hints.append("You take the address of an expression (e.g. &(x >> 8) or &MACRO). "
-                     "Store the value in a uint8_t variable first and pass &variable.")
+        hints.append("You take the address of a constant or expression (&0x80, &MACRO, &(x >> 8)): "
+                     "this is illegal in C. Paste these helpers at the top of your file and use "
+                     "wr(...)/rd(...) for every single-byte register access instead:\n"
+                     + _byte_helpers(component))
     if "conflicting types" in test_output:
         hints.append("A function signature differs from the header: copy the prototypes exactly.")
     if "implicit declaration" in test_output:
@@ -273,6 +284,8 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             f"The {component.upper()} is wired on {BUS.get(component, 'I2C')}: use only the "
             f"{'hal_spi_*' if BUS.get(component) == 'SPI' else 'hal_i2c_*'} functions. "
             f"Your file must start with #include \"{component}.h\" and use the types it declares.\n"
+            "For single-byte register access, define and use these helpers (never write &CONSTANT):\n"
+            f"```c\n{_byte_helpers(component)}```\n"
             "Start by searching the datasheet for what you need."},
     ]
     t0 = time.perf_counter()
@@ -400,7 +413,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             messages.append({"role": "user", "content":
                 "You resent the SAME code as your previous attempt (only comments changed), "
                 "so it fails with the SAME errors. You must change the code itself.\n"
-                + (_stall_hints(prev_out) or "- Read each compiler error and fix that exact line.")
+                + (_stall_hints(prev_out, component) or "- Read each compiler error and fix that exact line.")
                 + "\nResend the COMPLETE fixed driver in one ```c block."})
             continue
         prev_sig = sig
