@@ -176,6 +176,13 @@ class Harness:
             if fix:
                 msg += ("SIGNATURE MISMATCH: your definition differs from the header. "
                         "Use EXACTLY these return types and parameters:\n" + "\n".join(fix) + "\n")
+            miscalled = sorted(set(re.findall(
+                r"(?:too (?:few|many) arguments to function|passing argument \d+ of) [‘'](\w+)[’']",
+                cp.stderr)))
+            calls = [protos[n] for n in miscalled if n in protos]
+            if calls:
+                msg += ("CALL MISMATCH: you call these functions with wrong arguments. "
+                        "Their exact prototypes are:\n" + "\n".join(calls) + "\n")
             hints = _stall_hints(cp.stderr, self.c)
             if hints:
                 msg += "HINTS:\n" + hints + "\n"
@@ -312,9 +319,44 @@ def _inject_helpers(code: str, component: str) -> str:
     return "".join(lines[:last_inc + 1]) + block + "".join(lines[last_inc + 1:])
 
 
+def _struct_members(header: str, type_name: str) -> list[str]:
+    """Field names of `typedef struct {...} type_name;` (or `struct type_name {...}`) in a header."""
+    txt = re.sub(r"/\*.*?\*/", "", header, flags=re.S)
+    txt = re.sub(r"//[^\n]*", "", txt)
+    name = re.escape(type_name.split()[-1])
+    m = (re.search(r"typedef\s+struct\s*\w*\s*\{([^{}]*)\}\s*" + name + r"\s*;", txt)
+         or re.search(r"struct\s+" + name + r"\s*\{([^{}]*)\}", txt))
+    return re.findall(r"(\w+)\s*(?:\[[^\]]*\])?\s*;", m.group(1)) if m else []
+
+
+def _member_hints(test_output: str, component: str) -> list[str]:
+    """Invented struct fields (dev->addr ...): list the fields the header really declares."""
+    bad: dict[str, set[str]] = {}
+    for typ, member in re.findall(r"[‘']((?:struct )?\w+)[’'](?: \{aka [^}]*\})? has no member named "
+                                  r"[‘'](\w+)[’']", test_output):
+        bad.setdefault(typ, set()).add(member)
+    header = ROOT / f"specs/{component}.h"
+    text = header.read_text() if component and header.exists() else ""
+    hints = []
+    for typ, members in sorted(bad.items()):
+        real = _struct_members(text, typ)
+        h = f"{typ} has NO member {', '.join(sorted(members))}."
+        if real:
+            h += f" Its ONLY members are: {', '.join(real)}. Do not invent fields."
+        if BUS.get(component) == "SPI":
+            h += (" On SPI there is no device address: call wr(reg, v) / rd(reg, &v), "
+                  "or hal_spi_write(reg, buf, n) / hal_spi_read(reg, buf, n).")
+        hints.append(h)
+    return hints
+
+
 def _stall_hints(test_output: str, component: str = "") -> str:
     """Targeted reminders built from the compiler errors the model keeps ignoring."""
-    hints = []
+    hints = _member_hints(test_output, component)
+    if re.search(r"passing argument \d+ of [‘']hal_\w+[’'] makes pointer from integer", test_output):
+        hints.append("The data argument of the hal_* bus functions is a POINTER to a buffer plus a "
+                     "length, not the byte value. For one byte call the helpers the harness already "
+                     "provides:\n" + _byte_helpers(component).rstrip())
     undeclared = sorted(set(re.findall(r"[‘'](\w+)[’'] undeclared", test_output)))
     if undeclared:
         hints.append(f"These names do NOT exist anywhere: {', '.join(undeclared)}. "
