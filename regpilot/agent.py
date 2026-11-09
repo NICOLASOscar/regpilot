@@ -91,6 +91,9 @@ Rules:
   comments; write the formulas directly as C code. Keep the file compact (about 200 lines)."""
 
 
+BUS = {"bme280": "I2C", "sx1272": "SPI"}  # bus wiring of each harness mock
+
+
 @dataclass
 class RunResult:
     component: str
@@ -183,6 +186,9 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         {"role": "user", "content":
             f"Write the {component.upper()} driver ({component}.c) implementing this header:\n"
             f"```c\n{header}```\nHAL available:\n```c\n{hal}```\n"
+            f"The {component.upper()} is wired on {BUS.get(component, 'I2C')}: use only the "
+            f"{'hal_spi_*' if BUS.get(component) == 'SPI' else 'hal_i2c_*'} functions. "
+            f"Your file must start with #include \"{component}.h\" and use the types it declares.\n"
             "Start by searching the datasheet for what you need."},
     ]
     t0 = time.perf_counter()
