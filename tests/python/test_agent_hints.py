@@ -92,3 +92,43 @@ def test_fix_signatures_leaves_real_shape_differences_to_the_model():
             "int foo_tx(foo_dev_t *dev, uint8_t d, uint8_t len) { return 0; }\n"  # value vs pointer
             "int foo_set(foo_dev_t *dev, uint8_t mode);\n")  # already exact
     assert _fix_signatures(code, PROTOS) == (code, [])
+
+
+ASAN_DUMP = """  FAIL test_tx_packet:231: payload must be written to RegFifo
+[FAIL] tx_packet
+AddressSanitizer:DEADLYSIGNAL
+=================================================================
+==1==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000055 (pc 0x7 bp 0x7 sp 0x7 T0)
+==1==The signal is caused by a READ memory access.
+    #0 0x736e857a73de  (/usr/lib/x86_64-linux-gnu/libc.so.6+0x1a73de) (BuildId: 06)
+    #2 0x736e862ed834 in memcmp ../../src/libsanitizer/sanitizer_common_interceptors.inc:880
+    #4 0x574d4c71ea87 in test_rx_packet_success /x/tests/sx1272/test_sx1272.c:261
+    #5 0x574d4c720588 in main /x/tests/sx1272/test_sx1272.c:354
+rax = 0x000000000000001f  rbx = 0x0000000000000005
+SUMMARY: AddressSanitizer: SEGV (/usr/lib/x86_64-linux-gnu/libc.so.6+0x1a73de)
+==1==ABORTING"""
+
+
+def test_asan_dump_condensed_to_crashing_test_and_kept_test_lines():
+    from regpilot.agent import _crash_report, _failing_contract, _result_line
+    out = _crash_report(ASAN_DUMP, "sx1272")
+    assert out.startswith("[CRASH] rx_packet_success: AddressSanitizer SEGV, READ of address 0x000000000055")
+    assert "test_sx1272.c:261" in out and "caller-provided pointer" in out
+    assert "[FAIL] tx_packet" in out and "payload must be written" in out   # lines before the crash kept
+    assert "rax =" not in out and "BuildId" not in out                       # dump noise dropped
+    assert _result_line(out) == "[CRASH] rx_packet_success: AddressSanitizer SEGV"
+    assert "- sx1272_rx:" in _failing_contract(out, {"rx": "receive", "tx": "send"}, "sx1272")
+
+
+def test_asan_crash_in_driver_names_driver_line():
+    from regpilot.agent import _crash_report
+    dump = ASAN_DUMP.replace("#2 0x736e862ed834 in memcmp ../../src/libsanitizer/sanitizer_common_interceptors.inc:880",
+                             "#2 0x736e862ed834 in sx1272_rx /w/run/sx1272.c:97")
+    out = _crash_report(dump, "sx1272")
+    assert "Your driver crashed in sx1272_rx() at sx1272.c:97" in out
+
+
+def test_output_without_asan_unchanged():
+    from regpilot.agent import _crash_report
+    txt = "x.c:3:5: runtime error: signed integer overflow\nRESULT 1/2 tests passed (3/4 checks)"
+    assert _crash_report(txt, "sx1272") == txt

@@ -149,10 +149,16 @@ class Harness:
         (self.run_dir / f"{self.c}.attempt{attempt}.c").write_text(code)
         exe = self.run_dir / "test_bin"
         mocks = sorted(str(p) for p in (ROOT / "hal/mock").glob("*.c"))
+        # stdout to a pipe is block-buffered and a sanitizer abort never flushes it:
+        # a crash then hid every [PASS]/[FAIL] line printed before it.
+        unbuf = self.run_dir / "_unbuffered_stdout.c"
+        unbuf.write_text("#include <stdio.h>\n__attribute__((constructor)) static void "
+                         "regpilot_unbuffered(void) { setvbuf(stdout, NULL, _IONBF, 0); }\n")
         cmd = ["gcc", "-std=c11", "-O1", "-g", "-Wall", "-Wextra",
                "-fsanitize=address,undefined", "-fno-sanitize=shift-base",
                f"-I{ROOT/'hal'}", f"-I{ROOT/'hal/mock'}", f"-I{ROOT/'specs'}",
-               str(src), *mocks, str(ROOT / f"tests/{self.c}/test_{self.c}.c"), "-o", str(exe)]
+               str(src), *mocks, str(ROOT / f"tests/{self.c}/test_{self.c}.c"), str(unbuf),
+               "-o", str(exe)]
         cp = subprocess.run(cmd, capture_output=True, text=True)
         if cp.returncode != 0:
             lines = cp.stderr.splitlines()
@@ -194,6 +200,7 @@ class Harness:
         out = (rp.stdout + rp.stderr).strip()
         sanitizer = "runtime error" in out or "AddressSanitizer" in out
         ok = rp.returncode == 0 and not sanitizer
+        out = _crash_report(out, self.c)
         warn = [l for l in cp.stderr.splitlines() if "warning" in l][:5]
         if warn:
             out += "\nCOMPILER WARNINGS:\n" + "\n".join(warn)
@@ -252,7 +259,7 @@ def _checklist(contract: dict[str, str], component: str) -> str:
 def _failing_contract(test_output: str, contract: dict[str, str], component: str, limit: int = 4) -> str:
     """Contract lines of the functions whose tests fail (test name starts with the function name)."""
     names = []
-    for t in re.findall(r"\[FAIL\] (\w+)", test_output):
+    for t in re.findall(r"\[(?:CRASH|FAIL)\] (\w+)", test_output):
         cands = [n for n in contract if t == n or t.startswith(n + "_")]
         if cands:
             n = max(cands, key=len)
@@ -472,7 +479,43 @@ def _stall_hints(test_output: str, component: str = "") -> str:
     return "\n".join(f"- {h}" for h in hints)
 
 
+def _crash_report(out: str, component: str) -> str:
+    """AddressSanitizer aborts with a ~2 KB dump (registers, libc frames, build ids) that
+    small models cannot use, and the run ends without a RESULT line. Replace the dump with
+    which test crashed, the faulting access and the first driver/test frames, then keep
+    the test lines printed before the crash."""
+    i = out.find("AddressSanitizer")
+    if i < 0:
+        return out
+    i = out.rfind("\n", 0, i) + 1
+    before, dump = out[:i].rstrip(), out[i:]
+    m = re.search(r"ERROR: AddressSanitizer: ([\w-]+)(?: on (?:unknown )?address (0x[0-9a-fA-F]+))?", dump)
+    kind = m.group(1) if m else "crash"
+    acc = (re.search(r"caused by a (READ|WRITE) memory access", dump)
+           or re.search(r"\b(READ|WRITE) of size \d+", dump))
+    what = f"{acc.group(1)} of address {m.group(2)}" if acc and m and m.group(2) else (
+        acc.group(0) if acc else "")
+    frames = re.findall(r"#\d+ 0x[0-9a-fA-F]+ in (\w+) (\S+?):(\d+)", dump)
+    drv = next((f for f in frames if Path(f[1]).name == f"{component}.c"), None)
+    tst = next((f for f in frames if Path(f[1]).name == f"test_{component}.c"), None)
+    test = re.sub(r"^test_", "", tst[0]) if tst else "?"
+    msg = (f"[CRASH] {test}: AddressSanitizer {kind}" + (f", {what}" if what else "")
+           + " -- the test program aborted here; the tests after it did not run.\n")
+    if drv:
+        msg += (f"Your driver crashed in {drv[0]}() at {component}.c:{drv[2]}: that line accesses "
+                "memory through an invalid pointer or past the end of a buffer.\n")
+    elif tst:
+        msg += (f"The crash is in the test code (test_{component}.c:{tst[2]}) after your driver "
+                "returned: the test read memory through a pointer your driver set or should have "
+                "filled. Write results INTO the caller's buffer/struct through the pointer you "
+                "receive; never replace a caller-provided pointer with NULL or a made-up address.\n")
+    return msg + (("Test output before the crash:\n" + before) if before else "")
+
+
 def _result_line(test_output: str) -> str:
+    c = re.search(r"^\[CRASH\] .*?:[^,\n]*", test_output, re.M)
+    if c:
+        return c.group(0)
     m = re.search(r"RESULT .*", test_output)
     return m.group(0) if m else test_output.splitlines()[0] if test_output else "?"
 
