@@ -132,3 +132,19 @@ def test_output_without_asan_unchanged():
     from regpilot.agent import _crash_report
     txt = "x.c:3:5: runtime error: signed integer overflow\nRESULT 1/2 tests passed (3/4 checks)"
     assert _crash_report(txt, "sx1272") == txt
+
+
+def test_undeclared_constants_mapped_to_header_defines():
+    from regpilot.agent import _header_names_for
+    header = ("#ifndef FOO_H\n#define FOO_H\n#define FOO_OK 0\n#define FOO_REG_MODEM_CONFIG3 0x26\n"
+              "#define FOO_REG_IRQ_FLAGS 0x12\n#define FOO_REG_LNA 0x0C\n#define FOO_LNA_GAIN_MASK 0xE0\n")
+    out = _header_names_for(["REG_MODEM_CONFIG_3", "FOO_REG_IRQ_FLAGS1", "REG_LNA_GAIN", "REG_XYZ"], header)
+    assert out == ["  REG_MODEM_CONFIG_3 -> FOO_REG_MODEM_CONFIG3",
+                   "  FOO_REG_IRQ_FLAGS1 -> FOO_REG_IRQ_FLAGS",
+                   "  REG_LNA_GAIN -> not in the header; closest names: FOO_REG_LNA, FOO_LNA_GAIN_MASK"]
+    assert _header_names_for(["REG_A"], "") == []
+
+
+def test_undeclared_hint_uses_spec_header():
+    err = "x.c:126:12: error: ‘REG_MODEM_CONFIG_3’ undeclared (first use in this function)\n"
+    assert "REG_MODEM_CONFIG_3 -> SX1272_REG_MODEM_CONFIG3" in _stall_hints(err, "sx1272")

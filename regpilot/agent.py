@@ -10,6 +10,7 @@ Every step is logged to workspace/<run>/trace.jsonl (timings and token counts fr
 """
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import subprocess
@@ -454,6 +455,39 @@ def _member_hints(test_output: str, component: str) -> list[str]:
     return hints
 
 
+def _header_names_for(names: list[str], header: str) -> list[str]:
+    """Map invented constants (REG_MODEM_CONFIG_3) to the #define the header really has
+    (SX1272_REG_MODEM_CONFIG3): small models keep guessing spellings, and gcc's "did you
+    mean" points at their own wrong #defines. Compared without prefix and underscores;
+    unsure matches are only offered as candidates sharing a word."""
+    defs = [d for d in re.findall(r"^\s*#\s*define\s+(\w+)\s", header, flags=re.M)
+            if not d.endswith("_H")]
+    if not defs:
+        return []
+    prefix = re.match(r"([A-Za-z0-9]+_)", defs[0]).group(1) if "_" in defs[0] else ""
+    prefix = prefix if all(d.startswith(prefix) for d in defs) else ""
+
+    def norm(n: str) -> str:
+        n = n.upper()
+        return (n[len(prefix):] if prefix and n.startswith(prefix.upper()) else n).replace("_", "")
+
+    by_norm = {norm(d): d for d in defs}
+    out = []
+    for n in names:
+        if n in defs:
+            continue
+        hit = by_norm.get(norm(n)) or next(iter(
+            by_norm[k] for k in difflib.get_close_matches(norm(n), by_norm, n=1, cutoff=0.85)), None)
+        if hit:
+            out.append(f"  {n} -> {hit}")
+            continue
+        words = {w for w in n.upper().split("_") if len(w) > 2 and w not in ("REG", prefix.upper().rstrip("_"))}
+        cands = [d for d in defs if words & set(d.upper().split("_"))][:4]
+        if cands:
+            out.append(f"  {n} -> not in the header; closest names: {', '.join(cands)}")
+    return out
+
+
 def _stall_hints(test_output: str, component: str = "") -> str:
     """Targeted reminders built from the compiler errors the model keeps ignoring."""
     hints = _member_hints(test_output, component)
@@ -465,6 +499,11 @@ def _stall_hints(test_output: str, component: str = "") -> str:
     if undeclared:
         hints.append(f"These names do NOT exist anywhere: {', '.join(undeclared)}. "
                      "Use only names declared in the header (re-read it above).")
+        header = ROOT / f"specs/{component}.h"
+        renames = _header_names_for(undeclared, header.read_text() if component and header.exists() else "")
+        if renames:
+            hints.append("The header already defines the correct constants; use them instead of your "
+                         "own #defines (delete those):\n" + "\n".join(renames))
     if "lvalue required as unary" in test_output:
         hints.append("You take the address of a constant or expression (&0x80, &MACRO, &(x >> 8)): "
                      "this is illegal in C. The harness already provides these helpers: call "
