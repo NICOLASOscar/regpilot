@@ -126,6 +126,11 @@ class Harness:
             code = f'#include "{self.c}.h"\n' + code
             inc_note = (f'NOTE: your file did not #include "{self.c}.h"; the harness added it. '
                         "Always start the file with it.\n")
+        wrong = _wrong_bus(code, self.c)
+        if wrong:
+            (self.run_dir / f"{self.c}.attempt{attempt}.c").write_text(code)
+            return False, ("COMPILATION FAILED:\n" + inc_note + wrong)[:MAX_FEEDBACK_CHARS]
+        code = _inject_helpers(code, self.c)
         src.write_text(code)
         (self.run_dir / f"{self.c}.attempt{attempt}.c").write_text(code)
         exe = self.run_dir / "test_bin"
@@ -206,6 +211,61 @@ def _byte_helpers(component: str) -> str:
             "static int rd(uint8_t addr, uint8_t reg, uint8_t *v) { return hal_i2c_read(addr, reg, v, 1); }\n")
 
 
+def _hal_for_bus(hal: str, bus: str) -> str:
+    """Show the model only the HAL functions of its bus: with both visible, small models
+    fall back to the I2C pattern even for SPI parts."""
+    other = "i2c" if bus == "SPI" else "spi"
+    out, skip = [], False
+    for l in hal.splitlines():
+        if re.match(r"/\*\s*" + other.upper(), l.strip()):
+            skip = True; continue          # drop the other bus's comment block
+        if skip and l.strip().startswith("/*"):
+            continue
+        skip = False
+        if f"hal_{other}_" in l:
+            continue
+        out.append(l)
+    return "\n".join(out) + "\n"
+
+
+def _wrong_bus(code: str, component: str) -> str:
+    """Feedback if the driver calls the other bus's HAL (empty string if fine)."""
+    bus = BUS.get(component, "I2C")
+    other = "i2c" if bus == "SPI" else "spi"
+    body = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
+    body = re.sub(r"//[^\n]*", "", body)
+    used = sorted(set(re.findall(rf"\bhal_{other}_\w+", body)))
+    if not used:
+        return ""
+    if bus == "SPI":
+        how = ("replace every hal_i2c_write(addr, reg, &v, 1) by wr(reg, v) and every "
+               "hal_i2c_read(addr, reg, &v, 1) by rd(reg, &v); for bursts use "
+               "hal_spi_write(reg, buf, n) / hal_spi_read(reg, buf, n). There is NO device address on SPI.")
+    else:
+        how = ("replace every hal_spi_* call by hal_i2c_write(addr, reg, buf, n) / "
+               "hal_i2c_read(addr, reg, buf, n) using the address stored in the device struct.")
+    return (f"WRONG BUS (not compiled): the {component.upper()} is wired on {bus}, but your file calls "
+            f"{', '.join(used)}. Those functions do not reach the chip. {how}\n"
+            "These helpers are already provided by the harness (just call them):\n"
+            + _byte_helpers(component))
+
+
+_HELPER_DEF = re.compile(r"\b(?:static\s+)?(?:inline\s+)?\w+\s+\*?\s*(wr|rd)\s*\([^;{)]*\)\s*\{")
+
+
+def _inject_helpers(code: str, component: str) -> str:
+    """Prepend wr()/rd() after the includes unless the model defined its own."""
+    defined = set(_HELPER_DEF.findall(code))
+    helpers = [l for l in _byte_helpers(component).splitlines()
+               if not any(re.search(rf"\b{n}\s*\(", l.split("{")[0]) for n in defined)]
+    if not helpers:
+        return code
+    block = "".join("__attribute__((unused)) " + l + "\n" for l in helpers)
+    lines = code.splitlines(keepends=True)
+    last_inc = max((i for i, l in enumerate(lines) if l.lstrip().startswith("#include")), default=-1)
+    return "".join(lines[:last_inc + 1]) + block + "".join(lines[last_inc + 1:])
+
+
 def _stall_hints(test_output: str, component: str = "") -> str:
     """Targeted reminders built from the compiler errors the model keeps ignoring."""
     hints = []
@@ -215,7 +275,7 @@ def _stall_hints(test_output: str, component: str = "") -> str:
                      "Use only names declared in the header (re-read it above).")
     if "lvalue required as unary" in test_output:
         hints.append("You take the address of a constant or expression (&0x80, &MACRO, &(x >> 8)): "
-                     "this is illegal in C. Paste these helpers at the top of your file and use "
+                     "this is illegal in C. The harness already provides these helpers: call "
                      "wr(...)/rd(...) for every single-byte register access instead:\n"
                      + _byte_helpers(component))
     if "conflicting types" in test_output:
@@ -265,7 +325,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     harness = Harness(component, run_dir)
     client = ollama.Client(host=cfg.ollama_host)
     header = (ROOT / f"specs/{component}.h").read_text()
-    hal = (ROOT / "hal/hal.h").read_text()
+    hal = _hal_for_bus((ROOT / "hal/hal.h").read_text(), BUS.get(component, "I2C"))
 
     def log(**kw):
         kw["t"] = round(time.perf_counter() - t0, 3)
@@ -284,7 +344,8 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             f"The {component.upper()} is wired on {BUS.get(component, 'I2C')}: use only the "
             f"{'hal_spi_*' if BUS.get(component) == 'SPI' else 'hal_i2c_*'} functions. "
             f"Your file must start with #include \"{component}.h\" and use the types it declares.\n"
-            "For single-byte register access, define and use these helpers (never write &CONSTANT):\n"
+            "For single-byte register access call these helpers; the harness already provides them, "
+            "do NOT redefine them (never write &CONSTANT):\n"
             f"```c\n{_byte_helpers(component)}```\n"
             "Start by searching the datasheet for what you need."},
     ]
