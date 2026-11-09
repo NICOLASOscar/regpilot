@@ -144,6 +144,15 @@ class Harness:
             if missing:
                 msg += ("LINK ERROR: these functions declared in the header are NOT defined in your file: "
                         + ", ".join(missing) + ". You must implement every function of the header.\n")
+            conflicts = sorted(set(re.findall(r"conflicting types for [‘'](\w+)[’']", cp.stderr)))
+            protos = _header_protos(ROOT / f"specs/{self.c}.h")
+            fix = [protos[n] for n in conflicts if n in protos]
+            if fix:
+                msg += ("SIGNATURE MISMATCH: your definition differs from the header. "
+                        "Use EXACTLY these return types and parameters:\n" + "\n".join(fix) + "\n")
+            hints = _stall_hints(cp.stderr)
+            if hints:
+                msg += "HINTS:\n" + hints + "\n"
             return False, (msg + "\n".join(errs))[:MAX_FEEDBACK_CHARS]
         try:
             rp = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
@@ -156,6 +165,20 @@ class Harness:
         if warn:
             out += "\nCOMPILER WARNINGS:\n" + "\n".join(warn)
         return ok, out[:MAX_FEEDBACK_CHARS]
+
+
+def _header_protos(header: Path) -> dict[str, str]:
+    """Function name -> exact prototype (one line) declared in a spec header."""
+    if not header.exists():
+        return {}
+    txt = re.sub(r"/\*.*?\*/", "", header.read_text(), flags=re.S)
+    txt = re.sub(r"//[^\n]*", "", txt)
+    out = {}
+    for m in re.finditer(r"^[A-Za-z_][\w \t\*]*?\b(\w+)\s*\([^;{]*\)\s*;", txt, flags=re.M):
+        if m.group(0).lstrip().startswith(("typedef", "#", "return")):
+            continue
+        out[m.group(1)] = re.sub(r"\s+", " ", m.group(0)).strip()
+    return out
 
 
 def _code_sig(code: str) -> str:
