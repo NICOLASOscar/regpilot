@@ -129,8 +129,22 @@ class Harness:
                str(src), *mocks, str(ROOT / f"tests/{self.c}/test_{self.c}.c"), "-o", str(exe)]
         cp = subprocess.run(cmd, capture_output=True, text=True)
         if cp.returncode != 0:
-            errs = [l for l in cp.stderr.splitlines() if "error" in l or l.startswith(" ")]
-            return False, "COMPILATION FAILED:\n" + "\n".join(errs)[:MAX_FEEDBACK_CHARS]
+            lines = cp.stderr.splitlines()
+            missing = sorted(set(re.findall(r"undefined reference to [`'‘]([A-Za-z_]\w*)", cp.stderr)))
+            # error lines + their source context; skip warning context (noise)
+            errs, keep = [], False
+            for l in lines:
+                if "error:" in l:
+                    keep = True; errs.append(l)
+                elif "warning:" in l or "note:" in l or l.startswith("In function") or ": In function" in l:
+                    keep = False
+                elif l.startswith(" ") and keep:
+                    errs.append(l)
+            msg = "COMPILATION FAILED:\n"
+            if missing:
+                msg += ("LINK ERROR: these functions declared in the header are NOT defined in your file: "
+                        + ", ".join(missing) + ". You must implement every function of the header.\n")
+            return False, (msg + "\n".join(errs))[:MAX_FEEDBACK_CHARS]
         try:
             rp = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
         except subprocess.TimeoutExpired:
