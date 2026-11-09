@@ -319,6 +319,59 @@ def _inject_helpers(code: str, component: str) -> str:
     return "".join(lines[:last_inc + 1]) + block + "".join(lines[last_inc + 1:])
 
 
+_FUNC_HEAD = re.compile(r"^[A-Za-z_][\w \t\*]*?\b(\w+)\s*\([^;{]*\)\s*\{", re.M)
+
+
+def _func_defs(code: str) -> dict[str, str]:
+    """Top-level function name -> its full definition text (brace-matched, skipping
+    comments and string/char literals)."""
+    out, pos = {}, 0
+    while (m := _FUNC_HEAD.search(code, pos)):
+        i, depth = m.end(), 1
+        while i < len(code) and depth:
+            two = code[i:i + 2]
+            if two in ("//", "/*"):
+                end = code.find("\n" if two == "//" else "*/", i + 2)
+                i = len(code) if end < 0 else end + (2 if two == "/*" else 0)
+            elif code[i] in "\"'":
+                q, i = code[i], i + 1
+                while i < len(code) and code[i] != q:
+                    i += 2 if code[i] == "\\" else 1
+                i += 1
+            else:
+                depth += {"{": 1, "}": -1}.get(code[i], 0)
+                i += 1
+        if m.group(1) not in ("if", "for", "while", "switch"):
+            out.setdefault(m.group(1), code[m.start():i])
+        pos = i
+    return out
+
+
+def _restore_missing(code: str, prev: str, api: list[str]) -> tuple[str, list[str]]:
+    """Small models resend only the functions named in the last feedback and drop the
+    rest of the file (link error, one attempt lost). Re-append the model's own previous
+    definition of every dropped header function, plus the static helpers and #defines
+    those definitions use that the new file lacks. Returns (code, restored API names)."""
+    new, old = _func_defs(code), _func_defs(prev)
+    dropped = [n for n in api if n not in new and n in old]
+    if not dropped:
+        return code, []
+    macros = {m.group(1): m.group(0) for m in re.finditer(r"^[ \t]*#\s*define\s+(\w+).*$", prev, re.M)}
+    have = (set(new) | set(re.findall(r"^[ \t]*#\s*define\s+(\w+)", code, re.M))
+            | {"wr", "rd"})          # the harness injects its own byte helpers
+    take, todo = set(), list(dropped)
+    while todo:                      # dependency closure over the previous file
+        n = todo.pop()
+        if n in take or n in have:
+            continue
+        take.add(n)
+        body = old.get(n) or macros[n]
+        todo += [w for w in set(re.findall(r"\b[A-Za-z_]\w*\b", body)) if w in old or w in macros]
+    defs = [macros[n] for n in macros if n in take] + [b for n, b in old.items() if n in take]
+    block = "\n\n".join(defs)
+    return code.rstrip() + "\n\n/* restored by the harness from your previous attempt */\n" + block + "\n", dropped
+
+
 def _struct_members(header: str, type_name: str) -> list[str]:
     """Field names of `typedef struct {...} type_name;` (or `struct type_name {...}`) in a header."""
     txt = re.sub(r"/\*.*?\*/", "", header, flags=re.S)
@@ -448,6 +501,8 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     seen_calls: set[str] = set()
     prev_truncated = ""
     prev_sig, prev_out, stalls = "", "", 0
+    prev_code = ""
+    api = list(_header_protos(ROOT / f"specs/{component}.h"))
 
     while res.turns < max_turns and res.attempts < cfg.max_iterations:
         res.turns += 1
@@ -552,7 +607,11 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 nudged = True
             continue
 
-        sig = _code_sig(m.group(1))
+        code, restored = _restore_missing(m.group(1), prev_code, api)
+        if restored:
+            # keep the history showing the complete file, so the next answer starts from it
+            entry["content"] = entry["content"][:m.start(1)] + code + entry["content"][m.end(1):]
+        sig = _code_sig(code)
         if sig == prev_sig:
             # Same code as last attempt (comments aside): at temperature 0 the model is
             # stuck. Warn once with targeted hints, abort if it resends it again.
@@ -568,9 +627,14 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 + (_stall_hints(prev_out, component) or "- Read each compiler error and fix that exact line.")
                 + "\nResend the COMPLETE fixed driver in one ```c block."})
             continue
-        prev_sig = sig
+        prev_sig, prev_code = sig, code
         res.attempts += 1
-        ok, out = harness.check(m.group(1), res.attempts)
+        ok, out = harness.check(code, res.attempts)
+        if restored:   # after the first line, which is the run's result signature
+            head, _, rest = out.partition("\n")
+            out = (head + "\nNOTE: your answer left out " + ", ".join(restored) + "; the harness "
+                   "kept your previous version of them (end of the file). Always resend the "
+                   "COMPLETE file with every function of the header.\n" + rest)[:MAX_FEEDBACK_CHARS]
         prev_out = out
         res.tests = _result_line(out)
         log(turn=res.turns, kind="test", attempt=res.attempts, ok=ok, output=out)

@@ -32,3 +32,35 @@ def test_value_passed_as_hal_buffer_points_to_helpers():
 
 def test_no_hint_for_clean_output():
     assert _stall_hints("RESULT 10/10 passed", "sx1272") == ""
+
+
+PREV = """#include "foo.h"
+#define REG_A 0x01
+#define REG_B 0x02 // p. 3
+static int helper(uint8_t v) { return wr(REG_A, v); }
+int foo_init(foo_dev_t *dev) {
+    if (!dev) { return -1; }   /* } in comment */
+    const char *s = "}";
+    return helper(s[0]);
+}
+int foo_read(foo_dev_t *dev) { return 0; }
+"""
+
+
+def test_func_defs_brace_matched():
+    from regpilot.agent import _func_defs
+    defs = _func_defs(PREV)
+    assert list(defs) == ["helper", "foo_init", "foo_read"]
+    assert defs["foo_init"].endswith("return helper(s[0]);\n}")
+
+
+def test_restore_dropped_functions_with_their_deps():
+    from regpilot.agent import _func_defs, _restore_missing
+    new = '#include "foo.h"\nint foo_read(foo_dev_t *dev) { return 1; }\n'
+    code, restored = _restore_missing(new, PREV, ["foo_init", "foo_read"])
+    assert restored == ["foo_init"]
+    defs = _func_defs(code)
+    assert defs["foo_read"] == "int foo_read(foo_dev_t *dev) { return 1; }"   # new one kept
+    assert "helper" in defs and "#define REG_A 0x01" in code and "REG_B" not in code
+    assert "wr(" in code and "static int wr" not in code
+    assert _restore_missing(PREV, PREV, ["foo_init", "foo_read"]) == (PREV, [])
