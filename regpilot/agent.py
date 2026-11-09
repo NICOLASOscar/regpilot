@@ -119,6 +119,13 @@ class Harness:
 
     def check(self, code: str, attempt: int) -> tuple[bool, str]:
         src = self.run_dir / f"{self.c}.c"
+        # contract guard: the driver implements specs/<c>.h, so it must include it
+        # (small models drop the include and then every type is "unknown")
+        inc_note = ""
+        if not re.search(rf'#\s*include\s*[<"]{self.c}\.h[>"]', code):
+            code = f'#include "{self.c}.h"\n' + code
+            inc_note = (f'NOTE: your file did not #include "{self.c}.h"; the harness added it. '
+                        "Always start the file with it.\n")
         src.write_text(code)
         (self.run_dir / f"{self.c}.attempt{attempt}.c").write_text(code)
         exe = self.run_dir / "test_bin"
@@ -140,7 +147,7 @@ class Harness:
                     keep = False
                 elif l.startswith(" ") and keep:
                     errs.append(l)
-            msg = "COMPILATION FAILED:\n"
+            msg = "COMPILATION FAILED:\n" + inc_note
             if missing:
                 msg += ("LINK ERROR: these functions declared in the header are NOT defined in your file: "
                         + ", ".join(missing) + ". You must implement every function of the header.\n")
@@ -157,13 +164,15 @@ class Harness:
         try:
             rp = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
         except subprocess.TimeoutExpired:
-            return False, "TESTS TIMED OUT after 10 s (infinite loop? e.g. polling a status bit forever)."
+            return False, "TESTS TIMED OUT after 10 s (infinite loop? e.g. polling a status bit forever).\n" + inc_note
         out = (rp.stdout + rp.stderr).strip()
         sanitizer = "runtime error" in out or "AddressSanitizer" in out
         ok = rp.returncode == 0 and not sanitizer
         warn = [l for l in cp.stderr.splitlines() if "warning" in l][:5]
         if warn:
             out += "\nCOMPILER WARNINGS:\n" + "\n".join(warn)
+        if inc_note:
+            out += "\n" + inc_note
         return ok, out[:MAX_FEEDBACK_CHARS]
 
 
