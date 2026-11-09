@@ -23,6 +23,20 @@ from .config import ROOT, Config
 from .retrieve import read_page, search
 
 CODE_BLOCK = re.compile(r"```(?:c|C)?\s*\n(.*?)```", re.S)
+
+
+def _main_block(text: str):
+    """The driver block, not a snippet quoted in the model's explanation.
+
+    Models often explain the error first (quoting the faulty line or the gcc message
+    in its own fenced block) and then send the full file: take the block that defines
+    the most functions, longest on ties.
+    """
+    blocks = list(CODE_BLOCK.finditer(text))
+    if not blocks:
+        return None
+    defs = lambda m: len(re.findall(r"^[A-Za-z_][\w \t\*]*\([^;{]*\)\s*\{", m.group(1), re.M))
+    return max(blocks, key=lambda m: (defs(m), len(m.group(1))))
 MAX_TOOL_CHARS = 3000
 MAX_FEEDBACK_CHARS = 2500
 RESEARCH_BUDGET = 6   # tool calls allowed before the first attempt
@@ -470,7 +484,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 messages.append({"role": "tool", "content": out, "tool_name": name})
             continue
 
-        m = CODE_BLOCK.search(msg.content or "")
+        m = _main_block(msg.content or "")
         truncated = bool(last and getattr(last, "done_reason", None) == "length")
         if not m and truncated:
             # Hit num_predict without closing the code block. At temperature 0 the
