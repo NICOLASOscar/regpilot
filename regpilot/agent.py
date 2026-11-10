@@ -44,7 +44,21 @@ MAX_FEEDBACK_CHARS = 2500
 RESEARCH_BUDGET = 6   # tool calls allowed before the first attempt
 FIX_BUDGET = 2        # extra tool calls allowed between two attempts
 KEEP_TOOL_RESULTS = 4
+# Reply to a repeated tool call whose result is still in the history. Once that result
+# was elided the call is executed again: sx1272-20261110-230225 asked 8 times for the
+# page holding the Frf formula, which had been elided, and was told "its result is
+# above" each time, so attempts 3-8 were written without it. These replies do not take
+# a KEEP_TOOL_RESULTS slot (they used to push the real excerpts out of the history).
+DUP_CALL_MSG = "You already made this exact call; its result is above. Use it."
 NUM_PREDICT = 3500
+# Context budget. The sx1272 task message alone is ~6.9k of the 8192 tokens; once a
+# driver and its feedback were added, Ollama silently dropped the OLDEST messages (the
+# task: header, checklist) -- turn-2 prompts shrank from 6852 to 5098 tokens -- and
+# finally refused the request (400 "exceeds the available context size"). The harness
+# now trims the history itself, keeping the task (compacted if needed) and the latest
+# code/feedback. Ratio measured on that first prompt (dense C: 18.2k chars, 6852 tok).
+CHARS_PER_TOKEN = 2.6
+GEN_RESERVE_TOKENS = 2000    # room for the answer: a full driver is ~1800 tokens
 # LLM server watchdog (infrastructure, not model behaviour). The client used to wait
 # forever: one run sat 75 min on its first turn with an empty trace while the Ollama host
 # streamed ~0.1 tok/s (model partly offloaded, host swapping). Healthy hosts stream
@@ -751,9 +765,42 @@ def _result_line(test_output: str) -> str:
     return m.group(0) if m else test_output.splitlines()[0] if test_output else "?"
 
 
+def _compact_header(header: str) -> str:
+    """The header without its standalone comment lines/blocks (the function docs are
+    restated in the checklist); inline comments on declarations are kept."""
+    return re.sub(r"\n{2,}", "\n", re.sub(r"^[ \t]*/\*.*?\*/[ \t]*\n", "", header, flags=re.S | re.M))
+
+
+def _task_prompt(component: str, header: str, hal: str, contract: dict[str, str],
+                 level: int = 0) -> str:
+    """The task message. level 1 strips the header's standalone comments, level 2 also
+    drops the ALLOWED CONSTANTS list (the same names are the header's #defines)."""
+    consts = ("ALLOWED CONSTANTS (the ONLY register/bit/value names that exist; any other "
+              "UPPER_CASE name is a hallucination and will be rejected):\n"
+              + ", ".join(sorted(set(re.findall(r"^#define\s+(\w+)", header, re.M)))) + "\n"
+              if level < 2 else
+              "The header's #define names are the ONLY constants that exist; never invent others.\n")
+    header = _compact_header(header) if level >= 1 else header
+    return (
+        f"Write the {component.upper()} driver ({component}.c) implementing this header:\n"
+        f"```c\n{header}```\nHAL available:\n```c\n{hal}```\n"
+        f"The {component.upper()} is wired on {BUS.get(component, 'I2C')}: use only the "
+        f"{'hal_spi_*' if BUS.get(component) == 'SPI' else 'hal_i2c_*'} functions. "
+        f"Your file must start with #include \"{component}.h\" and use the types it declares.\n"
+        "For single-byte register access call these helpers; the harness already provides them, "
+        "do NOT redefine them (never write &CONSTANT):\n"
+        f"```c\n{_byte_helpers(component)}```\n"
+        + consts +
+        "IMPLEMENTATION CHECKLIST: each function must do exactly what its header comment says, "
+        "every step, in that order:\n" + _checklist(contract, component) +
+        "Start by searching the datasheet for what you need.")
+
+
 def _elide(messages: list[dict]) -> None:
-    """Shrink history: keep only the 3 latest tool results and the latest code version."""
-    tool_idx = [i for i, m in enumerate(messages) if m["role"] == "tool"]
+    """Shrink history: keep only the KEEP_TOOL_RESULTS latest datasheet results and the
+    latest code version."""
+    tool_idx = [i for i, m in enumerate(messages)
+                if m["role"] == "tool" and m["content"] != DUP_CALL_MSG]
     for i in tool_idx[:-KEEP_TOOL_RESULTS]:
         if not messages[i]["content"].startswith("[elided"):
             messages[i]["content"] = "[elided: older datasheet excerpt, re-query if needed]"
@@ -761,6 +808,41 @@ def _elide(messages: list[dict]) -> None:
                 if m["role"] == "assistant" and CODE_BLOCK.search(m.get("content") or "")]
     for i in code_idx[:-1]:
         messages[i]["content"] = "[previous version of the driver, superseded]"
+
+
+def _still_shown(tool_msg: dict | None) -> bool:
+    """True if this earlier tool result is still in the history (not elided)."""
+    return tool_msg is not None and not tool_msg["content"].startswith("[elided")
+
+
+def _prompt_chars(messages: list[dict]) -> int:
+    return sum(len(m.get("content") or "") + len(json.dumps(m.get("tool_calls", "")))
+               for m in messages)
+
+
+def _fit_context(messages: list[dict], max_chars: int, compact, level: int) -> int:
+    """Trim the history until it fits max_chars, least useful content first: harness
+    feedback older than the latest driver, then the task message compacted one level at
+    a time (compact(level) -> text, current level `level`, max 2), then datasheet
+    excerpts oldest first. The task message itself, the latest driver and everything
+    after it are never removed. Returns the task compaction level now in use."""
+    fits = lambda: _prompt_chars(messages) <= max_chars
+    code_idx = [i for i, m in enumerate(messages)
+                if m["role"] == "assistant" and CODE_BLOCK.search(m.get("content") or "")]
+    for m in messages[2:code_idx[-1] if code_idx else 2]:
+        if fits():
+            return level
+        if m["role"] == "user" and not m["content"].startswith("[elided"):
+            m["content"] = "[elided: older harness feedback]"
+    while level < 2 and not fits():
+        level += 1
+        messages[1]["content"] = compact(level)
+    for m in messages:
+        if fits():
+            break
+        if m["role"] == "tool" and not m["content"].startswith("[elided"):
+            m["content"] = "[elided: older datasheet excerpt, re-query if needed]"
+    return level
 
 
 def run_agent(component: str, cfg: Config, run_name: str | None = None,
@@ -799,28 +881,15 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
 
     messages = [
         {"role": "system", "content": SYSTEM},
-        {"role": "user", "content":
-            f"Write the {component.upper()} driver ({component}.c) implementing this header:\n"
-            f"```c\n{header}```\nHAL available:\n```c\n{hal}```\n"
-            f"The {component.upper()} is wired on {BUS.get(component, 'I2C')}: use only the "
-            f"{'hal_spi_*' if BUS.get(component) == 'SPI' else 'hal_i2c_*'} functions. "
-            f"Your file must start with #include \"{component}.h\" and use the types it declares.\n"
-            "For single-byte register access call these helpers; the harness already provides them, "
-            "do NOT redefine them (never write &CONSTANT):\n"
-            f"```c\n{_byte_helpers(component)}```\n"
-            "ALLOWED CONSTANTS (the ONLY register/bit/value names that exist; any other "
-            "UPPER_CASE name is a hallucination and will be rejected):\n"
-            + ", ".join(sorted(set(re.findall(r"^#define\s+(\w+)", header, re.M)))) + "\n"
-            "IMPLEMENTATION CHECKLIST: each function must do exactly what its header comment says, "
-            "every step, in that order:\n" + _checklist(contract, component) +
-            "Start by searching the datasheet for what you need."},
+        {"role": "user", "content": _task_prompt(component, header, hal, contract)},
     ]
+    task_level = 0
     t0 = time.perf_counter()
     res = RunResult(component, cfg.model, False, 0, 0, 0.0, "", str(run_dir))
     max_turns = cfg.max_iterations * 6
     nudged = False
     budget = RESEARCH_BUDGET
-    seen_calls: set[str] = set()
+    seen_calls: dict[str, dict] = {}   # call key -> the tool message holding its result
     prev_truncated = ""
     prev_sig, prev_out, stalls = "", "", 0
     prev_code = ""
@@ -836,6 +905,9 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             messages.append({"role": "user", "content":
                 "Research budget used. Do not call tools. Write the COMPLETE driver now, "
                 "in one ```c block, using what you found."})
+        task_level = _fit_context(
+            messages, int((cfg.num_ctx - GEN_RESERVE_TOKENS) * CHARS_PER_TOKEN),
+            lambda lv: _task_prompt(component, header, hal, contract, lv), task_level)
         content, calls, last, looped = "", [], None, False
         chunks, t_first, infra = 0, None, ""
         try:
@@ -858,6 +930,8 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         except httpx.TimeoutException as e:
             infra = (f"LLM SERVER TIMEOUT: no data for {HTTP_READ_TIMEOUT_S} s after "
                      f"{chunks} tokens ({type(e).__name__}); check the Ollama host")
+        except ollama.ResponseError as e:   # e.g. 400 context overflow: end with a result
+            infra = f"LLM SERVER ERROR: {e.error} (status code: {e.status_code})"
         if infra:
             dt = time.perf_counter() - tl
             res.llm_seconds += dt
@@ -905,8 +979,8 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 budget -= 1
                 key = json.dumps([name, args], sort_keys=True)
                 try:
-                    if key in seen_calls:
-                        out = "You already made this exact call; its result is above. Use it."
+                    if _still_shown(seen_calls.get(key)):
+                        out = DUP_CALL_MSG
                     elif name == "search_datasheet":
                         hits = search(component, str(args.get("query", "")), cfg, k=4)
                         out = "\n\n".join(f"[{h.cite()}]\n{h.text[:700]}" for h in hits)
@@ -916,11 +990,13 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                         out = f"Unknown tool {name}."
                 except Exception as e:  # surface tool errors to the model
                     out = f"Tool error: {e}"
-                seen_calls.add(key)
                 out = out[:MAX_TOOL_CHARS]
                 log(turn=res.turns, kind="tool", name=name, args=args, chars=len(out))
                 say(f"   {name}({json.dumps(args, ensure_ascii=False)}) -> {len(out)} chars")
-                messages.append({"role": "tool", "content": out, "tool_name": name})
+                tool_msg = {"role": "tool", "content": out, "tool_name": name}
+                messages.append(tool_msg)
+                if out != DUP_CALL_MSG:
+                    seen_calls[key] = tool_msg
             continue
 
         m = _main_block(msg.content or "")
