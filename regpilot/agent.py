@@ -528,12 +528,33 @@ def _match_header_names(names: list[str], header: str) -> dict[str, tuple[str | 
     return out
 
 
-def _header_names_for(names: list[str], header: str) -> list[str]:
-    """Hint lines for undeclared constants; unsure matches only offered as candidates."""
+_ERROR_NAME = re.compile(r"(?:^|_)(?:E|ERR|ERROR)(?:_|$)")
+
+
+def _return_codes(header: str) -> list[str]:
+    """The header's status codes (X_OK = 0 and the negative X_E_* values), each with its
+    header comment: "X_E_BUS (a HAL call failed)"."""
     out = []
+    for name, val, note in re.findall(
+            r"^\s*#\s*define\s+(\w+)\s+\(?\s*(-\s*\d+|0)\s*\)?[ \t]*(?:/\*\s*(.*?)\s*\*/)?[ \t]*$",
+            header, flags=re.M):
+        if val.startswith("-") or name.endswith("_OK"):
+            out.append(f"{name} ({note})" if note else name)
+    return out
+
+
+def _header_names_for(names: list[str], header: str) -> list[str]:
+    """Hint lines for undeclared constants; unsure matches only offered as candidates.
+    An invented error code (X_E_TIMEOUT) gets the header's return codes, not the register
+    names that merely share a word (IRQ_RX_TIMEOUT): those misled the model into keeping it."""
+    out = []
+    codes = _return_codes(header)
     for n, (hit, cands) in _match_header_names(names, header).items():
         if hit:
             out.append(f"  {n} -> {hit}")
+        elif codes and _ERROR_NAME.search(n.upper()):
+            out.append(f"  {n} -> not in the header, and you may not add error codes. The ONLY "
+                       f"return codes are: {', '.join(codes)}. Return one of these.")
         elif cands:
             out.append(f"  {n} -> not in the header; closest names: {', '.join(cands)}")
     return out

@@ -231,3 +231,23 @@ def test_unknown_consts_guard():
     hdr = "#define SX1272_REG_RSSI_VALUE 0x1B\n#define SX1272_OK 0\n"
     code = "#define MY_X 1\nint f(){ return SX1272_REG_RSSI + SX1272_REG_RSSI_VALUE + MY_X + SX1272_OK; } // FOO_BAR\n"
     assert agent._unknown_consts(code, hdr) == ["SX1272_REG_RSSI"]
+
+
+def test_invented_error_code_gets_header_return_codes():
+    # SX1272_E_TIMEOUT used to get "closest names: SX1272_IRQ_RX_TIMEOUT, ..." (registers)
+    from regpilot.agent import _header_names_for
+    header = ("#define FOO_OK 0\n#define FOO_E_BUS -1  /* a HAL call failed */\n"
+              "#define FOO_E_PARAM -3\n#define FOO_IRQ_RX_TIMEOUT 0x80\n#define FOO_MODE_SLEEP 0\n")
+    out = _header_names_for(["FOO_E_TIMEOUT", "FOO_E_PARM", "FOO_RX_TIMEOUT"], header)
+    assert out[0] == ("  FOO_E_TIMEOUT -> not in the header, and you may not add error codes. The ONLY "
+                      "return codes are: FOO_OK, FOO_E_BUS (a HAL call failed), FOO_E_PARAM. "
+                      "Return one of these.")
+    assert out[1] == "  FOO_E_PARM -> FOO_E_PARAM"
+    assert out[2] == "  FOO_RX_TIMEOUT -> FOO_IRQ_RX_TIMEOUT"   # not an error name: unchanged
+
+
+def test_undeclared_error_code_hint_uses_spec_header():
+    err = "x.c:59:36: error: ‘SX1272_E_TIMEOUT’ undeclared (first use in this function)\n"
+    hints = _stall_hints(err, "sx1272")
+    assert "SX1272_E_TIMEOUT -> not in the header, and you may not add error codes" in hints
+    assert "SX1272_E_BUS (a HAL call failed)" in hints and "SX1272_IRQ_RX_TIMEOUT" not in hints
