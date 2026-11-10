@@ -131,6 +131,7 @@ class Harness:
     def __init__(self, component: str, run_dir: Path):
         self.c = component
         self.run_dir = run_dir
+        self.renames: dict[str, str] = {}   # names the last check() respelled
 
     def check(self, code: str, attempt: int) -> tuple[bool, str]:
         src = self.run_dir / f"{self.c}.c"
@@ -161,6 +162,21 @@ class Harness:
                str(src), *mocks, str(ROOT / f"tests/{self.c}/test_{self.c}.c"), str(unbuf),
                "-o", str(exe)]
         cp = subprocess.run(cmd, capture_output=True, text=True)
+        # misspelled header constants (REG_VERSION, ..._FRF_MSB) were 2 of the last 3
+        # attempts of a run that had already compiled: respell the sure ones and retry
+        self.renames = {}
+        if cp.returncode != 0:
+            self.renames = _sure_renames(
+                sorted(set(re.findall(r"[‘'](\w+)[’'] undeclared", cp.stderr))),
+                (ROOT / f"specs/{self.c}.h").read_text())
+            if self.renames:
+                code = _apply_renames(code, self.renames)
+                src.write_text(code)
+                (self.run_dir / f"{self.c}.attempt{attempt}.c").write_text(code)
+                cp = subprocess.run(cmd, capture_output=True, text=True)
+                inc_note += ("NOTE: these names do not exist; the harness replaced them with the "
+                             "header constants: " + ", ".join(f"{a} -> {b}" for a, b in self.renames.items())
+                             + ". Use the header names from now on.\n")
         if cp.returncode != 0:
             lines = cp.stderr.splitlines()
             missing = sorted(set(re.findall(r"undefined reference to [`'‘]([A-Za-z_]\w*)", cp.stderr)))
@@ -206,8 +222,8 @@ class Harness:
         warn = [l for l in cp.stderr.splitlines() if "warning" in l][:5]
         if warn:
             out += "\nCOMPILER WARNINGS:\n" + "\n".join(warn)
-        if inc_note:
-            out += "\n" + inc_note
+        if inc_note:   # kept within the budget: long test output must not cut the notes
+            out = out[:MAX_FEEDBACK_CHARS - len(inc_note) - 1] + "\n" + inc_note
         return ok, out[:MAX_FEEDBACK_CHARS]
 
 
@@ -456,15 +472,15 @@ def _member_hints(test_output: str, component: str) -> list[str]:
     return hints
 
 
-def _header_names_for(names: list[str], header: str) -> list[str]:
+def _match_header_names(names: list[str], header: str) -> dict[str, tuple[str | None, list[str]]]:
     """Map invented constants (REG_MODEM_CONFIG_3) to the #define the header really has
     (SX1272_REG_MODEM_CONFIG3): small models keep guessing spellings, and gcc's "did you
-    mean" points at their own wrong #defines. Compared without prefix and underscores;
-    unsure matches are only offered as candidates sharing a word."""
+    mean" points at their own wrong #defines. Compared without prefix and underscores.
+    Returns {name: (sure match or None, candidates ranked by shared words)}."""
     defs = [d for d in re.findall(r"^\s*#\s*define\s+(\w+)\s", header, flags=re.M)
             if not d.endswith("_H")]
     if not defs:
-        return []
+        return {}
     prefix = re.match(r"([A-Za-z0-9]+_)", defs[0]).group(1) if "_" in defs[0] else ""
     prefix = prefix if all(d.startswith(prefix) for d in defs) else ""
 
@@ -472,21 +488,62 @@ def _header_names_for(names: list[str], header: str) -> list[str]:
         n = n.upper()
         return (n[len(prefix):] if prefix and n.startswith(prefix.upper()) else n).replace("_", "")
 
+    def words(n: str) -> set[str]:
+        n = n.upper()
+        n = n[len(prefix):] if prefix and n.startswith(prefix.upper()) else n
+        return {re.sub(r"\d+$", "", w) for w in n.split("_") if w} - {""}
+
     by_norm = {norm(d): d for d in defs}
-    out = []
+    out: dict[str, tuple[str | None, list[str]]] = {}
     for n in names:
         if n in defs:
             continue
         hit = by_norm.get(norm(n)) or next(iter(
             by_norm[k] for k in difflib.get_close_matches(norm(n), by_norm, n=1, cutoff=0.85)), None)
+        w = words(n)
+        key = {x for x in w if len(x) > 2 and x != "REG"}
+        # most shared words first (REG counts: a register name wants a register), then
+        # fewest extra words: LONG_RANGE_MODE -> OP_MODE_LONG_RANGE_MODE, not MODE_SLEEP
+        ranked = sorted((d for d in defs if key & words(d)),
+                        key=lambda d: (-len(w & words(d)), len(words(d) - w)))
+        out[n] = (hit, ranked[:4])
+    return out
+
+
+def _header_names_for(names: list[str], header: str) -> list[str]:
+    """Hint lines for undeclared constants; unsure matches only offered as candidates."""
+    out = []
+    for n, (hit, cands) in _match_header_names(names, header).items():
         if hit:
             out.append(f"  {n} -> {hit}")
-            continue
-        words = {w for w in n.upper().split("_") if len(w) > 2 and w not in ("REG", prefix.upper().rstrip("_"))}
-        cands = [d for d in defs if words & set(d.upper().split("_"))][:4]
-        if cands:
+        elif cands:
             out.append(f"  {n} -> not in the header; closest names: {', '.join(cands)}")
     return out
+
+
+def _sure_renames(names: list[str], header: str) -> dict[str, str]:
+    """Undeclared macro-like names the harness may rename itself: only sure spelling matches
+    that keep the kind (register vs bit/value), the words (RX_TIMEOUT never -> IRQ_RX_TIMEOUT)
+    and the index (THRESH6 never -> THRESH5)."""
+    out = {}
+    for n, (hit, _) in _match_header_names(names, header).items():
+        if not hit or not n.isupper():
+            continue
+        pre = hit.split("_")[0] + "_"
+        a, b = n.upper().removeprefix(pre), hit.upper().removeprefix(pre)
+        wa, wb = ([w for w in re.sub(r"\d+", "", x).split("_") if w] for x in (a, b))
+        da, db = ("".join(re.findall(r"\d", x)) for x in (a, b))
+        if (len(wa) == len(wb) and ("REG" in wa) == ("REG" in wb)
+                and (da == db or (da == "1" and db == ""))):
+            out[n] = hit
+    return out
+
+
+def _apply_renames(code: str, renames: dict[str, str]) -> str:
+    if not renames:
+        return code
+    pat = re.compile(r"\b(" + "|".join(map(re.escape, renames)) + r")\b")
+    return pat.sub(lambda m: renames[m.group(1)], code)
 
 
 _STRING_H = {"memcpy", "memset", "memcmp", "memmove", "strlen", "strcmp", "strncmp", "strcpy", "strncpy"}
@@ -836,6 +893,9 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         prev_sig, prev_code = sig, code
         res.attempts += 1
         ok, out = harness.check(code, res.attempts)
+        if harness.renames:
+            prev_code = _apply_renames(code, harness.renames)
+            entry["content"] = _apply_renames(entry["content"], harness.renames)
         if restored:   # after the first line, which is the run's result signature
             head, _, rest = out.partition("\n")
             out = (head + "\nNOTE: your answer left out " + ", ".join(restored) + "; the harness "

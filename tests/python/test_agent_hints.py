@@ -194,3 +194,33 @@ def test_implicit_function_mapped_to_real_api():
     assert "memcpy: add #include <string.h>" in hints
     assert "my_helper is not in the header or hal.h" in hints
     assert "hal_i2c_write: this part is on SPI" in hints
+
+
+def test_sure_renames_keep_kind_and_index():
+    from regpilot.agent import _sure_renames
+    header = ("#define FOO_REG_VERSION 0x42\n#define FOO_REG_FR_MSB 0x06\n#define FOO_REG_IRQ_FLAGS 0x12\n"
+              "#define FOO_REG_AGC_THRESH5 0x66\n#define FOO_IRQ_RX_TIMEOUT 0x80\n")
+    out = _sure_renames(["REG_VERSION", "FOO_REG_FRF_MSB", "FOO_REG_IRQ_FLAGS1",
+                         "REG_AGC_THRESH6", "FOO_RX_TIMEOUT", "version"], header)
+    assert out == {"REG_VERSION": "FOO_REG_VERSION", "FOO_REG_FRF_MSB": "FOO_REG_FR_MSB",
+                   "FOO_REG_IRQ_FLAGS1": "FOO_REG_IRQ_FLAGS"}
+
+
+def test_candidates_ranked_by_shared_words():
+    from regpilot.agent import _header_names_for
+    header = ("#define FOO_MODE_SLEEP 0\n#define FOO_MODE_STANDBY 1\n#define FOO_MODE_TX 3\n"
+              "#define FOO_MODE_RX 5\n#define FOO_OP_MODE_LONG_RANGE_MODE 0x80\n")
+    out = _header_names_for(["FOO_LONG_RANGE_MODE", "FOO_SLEEP_MODE"], header)
+    assert out[0].startswith("  FOO_LONG_RANGE_MODE -> not in the header; closest names: FOO_OP_MODE_LONG_RANGE_MODE,")
+    assert out[1].startswith("  FOO_SLEEP_MODE -> not in the header; closest names: FOO_MODE_SLEEP,")
+
+
+def test_harness_respells_sure_header_names(tmp_path):
+    from regpilot.agent import Harness
+    code = ('#include "sx1272.h"\n'
+            "int sx1272_read_version(uint8_t *v) { return hal_spi_read(REG_VERSION, v, 1); }\n")
+    h = Harness("sx1272", tmp_path)
+    ok, out = h.check(code, 1)
+    assert not ok and h.renames == {"REG_VERSION": "SX1272_REG_VERSION"}
+    assert "REG_VERSION -> SX1272_REG_VERSION" in out and "undeclared" not in out
+    assert "hal_spi_read(SX1272_REG_VERSION" in (tmp_path / "sx1272.attempt1.c").read_text()
