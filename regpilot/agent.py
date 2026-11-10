@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import httpx
 import ollama
 
 from .config import ROOT, Config
@@ -44,6 +45,13 @@ RESEARCH_BUDGET = 6   # tool calls allowed before the first attempt
 FIX_BUDGET = 2        # extra tool calls allowed between two attempts
 KEEP_TOOL_RESULTS = 4
 NUM_PREDICT = 3500
+# LLM server watchdog (infrastructure, not model behaviour). The client used to wait
+# forever: one run sat 75 min on its first turn with an empty trace while the Ollama host
+# streamed ~0.1 tok/s (model partly offloaded, host swapping). Healthy hosts stream
+# 10-25 tok/s; below MIN_STREAM_TPS after STREAM_GRACE_S the run stops with a diagnosis.
+HTTP_READ_TIMEOUT_S = 600    # max silence between two bytes (covers prompt evaluation)
+STREAM_GRACE_S = 180
+MIN_STREAM_TPS = 1.0
 # Degeneration guard. Legitimate drivers contain long runs of near-identical lines
 # (dig_P1..dig_P9, #define tables), so digit-normalised similarity alone is not a loop.
 # A loop is either an exact chunk repeated 4+ times in a row, or 24+ consecutive lines
@@ -52,6 +60,16 @@ NUM_PREDICT = 3500
 EXACT_LOOP = re.compile(r"(.{20,200}?)\1{3,}", re.S)
 NORM_RUN = 24
 INLINE_LOOP = re.compile(r"([^\n]{8,120}?)\1{11,}")  # same-line chunk x12, digits normalised
+
+
+def _too_slow(chunks: int, streaming_s: float) -> str:
+    """Diagnosis when the server streams far below any usable speed (one chunk ~ one token,
+    thinking tokens included), else ''."""
+    if streaming_s < STREAM_GRACE_S or chunks / streaming_s >= MIN_STREAM_TPS:
+        return ""
+    return (f"LLM SERVER TOO SLOW: {chunks} tokens in {streaming_s:.0f} s "
+            f"({chunks / streaming_s:.2f} tok/s < {MIN_STREAM_TPS}); check the Ollama host "
+            "(memory pressure, model offloaded to CPU)")
 
 
 def _looping(text: str) -> bool:
@@ -743,7 +761,8 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             run_name = f"{base}-{n}"
     trace = (run_dir / "trace.jsonl").open("w")
     harness = Harness(component, run_dir)
-    client = ollama.Client(host=cfg.ollama_host)
+    client = ollama.Client(host=cfg.ollama_host,
+                           timeout=httpx.Timeout(HTTP_READ_TIMEOUT_S, connect=30))
     header = (ROOT / f"specs/{component}.h").read_text()
     hal = _hal_for_bus((ROOT / "hal/hal.h").read_text(), BUS.get(component, "I2C"))
     contract = _contract(header, component)
@@ -797,17 +816,36 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 "Research budget used. Do not call tools. Write the COMPLETE driver now, "
                 "in one ```c block, using what you found."})
         content, calls, last, looped = "", [], None, False
-        for ch in client.chat(model=cfg.model, messages=messages, tools=tools_now, stream=True,
-                              options={"temperature": 0, "seed": 42, "num_ctx": cfg.num_ctx,
-                                       "num_predict": NUM_PREDICT, "repeat_penalty": 1.05,
-                                       "repeat_last_n": 128}):
-            last = ch
-            content += ch.message.content or ""
-            if ch.message.tool_calls:
-                calls.extend(ch.message.tool_calls)
-            if len(content) % 400 < len(ch.message.content or "") and _looping(content):
-                looped = True
-                break
+        chunks, t_first, infra = 0, None, ""
+        try:
+            for ch in client.chat(model=cfg.model, messages=messages, tools=tools_now, stream=True,
+                                  options={"temperature": 0, "seed": 42, "num_ctx": cfg.num_ctx,
+                                           "num_predict": NUM_PREDICT, "repeat_penalty": 1.05,
+                                           "repeat_last_n": 128}):
+                last = ch
+                chunks += 1
+                t_first = t_first or time.perf_counter()
+                content += ch.message.content or ""
+                if ch.message.tool_calls:
+                    calls.extend(ch.message.tool_calls)
+                if len(content) % 400 < len(ch.message.content or "") and _looping(content):
+                    looped = True
+                    break
+                infra = _too_slow(chunks, time.perf_counter() - t_first)
+                if infra:
+                    break
+        except httpx.TimeoutException as e:
+            infra = (f"LLM SERVER TIMEOUT: no data for {HTTP_READ_TIMEOUT_S} s after "
+                     f"{chunks} tokens ({type(e).__name__}); check the Ollama host")
+        if infra:
+            dt = time.perf_counter() - tl
+            res.llm_seconds += dt
+            res.tests = infra
+            res.tool_calls["infra_aborts"] = 1
+            log(turn=res.turns, kind="infra", seconds=round(dt, 2), chunks=chunks,
+                prompt_chars=sum(len(m.get("content") or "") for m in messages), error=infra)
+            say(f"turn {res.turns}: {dt:5.1f}s  {infra} -> aborting run")
+            break
         dt = time.perf_counter() - tl
         pe = (last.prompt_eval_count or 0) if last and not looped else 0
         ec = (last.eval_count or 0) if last and not looped else len(content) // 3
