@@ -271,10 +271,48 @@ entre 656 et 4707~tokens) que sur le M2 (\textbf{-24\,\%}), confirmant le goulot
 (\code{powermetrics}) et l'exécution complète de l'agent n'ont pas encore été mesurées sur le M2.
 
 \section{Résultats des runs agent complets}\label{sec:full_runs}
-Les exécutions complètes de l'agent (\code{regpilot generate bme280} avec boucle de correction jusqu'à passage des tests)
-sont en cours de collecte sur les deux plateformes. Cette section sera complétée avec, par plateforme~: taux de
-réussite aux tests (code qui compile et passe 100\,\% des vérifications), nombre d'itérations de correction, temps total
-par tâche, débit moyen de génération (tok/s), mémoire au pic et consommation électrique.
+Les exécutions complètes de l'agent (boucle de correction jusqu'à passage des tests) sont en cours de collecte.
+Cette section sera complétée avec, par plateforme~: taux de réussite aux tests (code qui compile et passe 100\,\% des
+vérifications), nombre d'itérations de correction, temps total par tâche, débit moyen de génération (tok/s), mémoire
+au pic et consommation électrique.
+
+\subsection{SX1272 sur le M2 8~Go (Qwen3~4B Instruct-2507, nuit du 2026-11-09)}
+Une boucle automatique a enchaîné 9~exécutions de \code{regpilot generate sx1272} sur le M2 8~Go (Qwen3~4B
+Instruct-2507 Q4\_K\_M, maximum de 8~tentatives de compilation/test par exécution). \textbf{Aucune n'a réussi (0/9)}.
+Entre deux exécutions, la boucle a analysé l'échec et commité un correctif du harnais (8~correctifs au total, tous dans
+\code{regpilot/agent.py} et ses tests), si bien que les exécutions ne sont \emph{pas} à harnais constant. Aucune
+exécution n'a été faite sur la GTX~1050~Ti pour cette tâche.
+
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}rrrrrl@{}}
+\toprule
+Exéc. & Tentatives & Durée (s) & Tokens générés & tok/s & Dernier échec \\
+\midrule
+1 & 3 & 790  & \num{12251} & 15,6 & compilation (champ inexistant) \\
+2 & 8 & 1284 & \num{17049} & 13,3 & test \code{test\_init\_ok\_and\_chip\_id} \\
+3 & 8 & 1424 & \num{17977} & 12,7 & compilation (types en conflit) \\
+4 & 8 & 1517 & \num{19186} & 12,7 & AddressSanitizer (crash) \\
+5 & 8 & 1504 & \num{19064} & 12,7 & compilation (identifiant non déclaré) \\
+6 & 8 & 1722 & \num{20917} & 12,3 & compilation (identifiant non déclaré) \\
+7 & 8 & 1603 & \num{19318} & 12,1 & compilation (déclaration implicite) \\
+8 & 8 & 1445 & \num{17419} & 12,1 & compilation (identifiant non déclaré) \\
+9 & 8 & 1426 & \num{17801} & 12,5 & compilation (identifiant non déclaré) \\
+\bottomrule
+\end{tabular}
+\caption{Exécutions SX1272 sur le M2 8~Go, dans l'ordre chronologique. Le débit est \code{tokens\_gen / llm\_seconds}
+de \code{result.json}. L'exécution~1 s'est arrêtée à 3~tentatives (2~blocages signalés par la boucle).}
+\end{table}
+
+Sur les 9~exécutions, le débit de génération vaut \SI{12.7}{tok/s} en moyenne pondérée (\num{160982} tokens en
+\SI{12653}{s} d'inférence), et de \SIrange{12.1}{15.6}{tok/s} selon l'exécution. C'est inférieur aux
+\SIrange{20}{27}{tok/s} de \code{bench/speed.py} (section~\ref{sec:compare}) ; nous n'avons pas isolé la cause. Les
+exécutions de 8~tentatives durent de \SI{1284}{s} à \SI{1722}{s} (médiane \SI{1475}{s}, soit $\approx$\SI{25}{min}), et
+l'inférence représente plus de 98\,\% de ce temps. D'après le journal de la boucle, seules les exécutions~2 (tests lancés à partir de la
+tentative~6) et~4 (crash ASan en test) ont atteint l'exécution des tests~; les autres se sont terminées sur une erreur de
+compilation. Le modèle 4B a donc eu du mal à produire un fichier C qui compile contre l'en-tête fourni (signatures
+redéfinies, constantes inventées ou mal orthographiées), et ce problème a persisté malgré les correctifs de retour
+d'erreur ajoutés au harnais. Les huit correctifs n'ont pas fait passer le taux de réussite au-dessus de 0/9~; avec une
+seule exécution par état du harnais, on ne peut pas dire s'ils ont amélioré quoi que ce soit.
 
 \section{Discussion}
 Ces deux échecs indiquent des besoins matériels concrets :
