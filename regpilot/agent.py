@@ -350,6 +350,27 @@ def _elide(messages: list[dict]) -> None:
         messages[i]["content"] = "[previous version of the driver, superseded]"
 
 
+def _shrink(messages: list[dict]) -> None:
+    """Emergency shrink after a context-overflow 400: drop every tool result and cut long feedback."""
+    for i, m in enumerate(messages):
+        if m["role"] == "tool":
+            m["content"] = "[elided: context full]"
+        elif m["role"] == "user" and i > 1 and len(m["content"]) > 2500:
+            m["content"] = m["content"][:2500] + "\n[...truncated: context full]"
+
+
+def _safe_stream(client, messages: list[dict], **kw):
+    """client.chat(stream=True), retried once with a shrunk history when the prompt overflows num_ctx."""
+    for attempt in (0, 1):
+        try:
+            yield from client.chat(messages=messages, stream=True, **kw)
+            return
+        except Exception as e:  # ollama.ResponseError; avoid importing it here
+            if attempt or "exceeds the available context" not in str(e):
+                raise
+            _shrink(messages)
+
+
 def run_agent(component: str, cfg: Config, run_name: str | None = None,
               verbose: bool = True) -> RunResult:
     # Unique per run: host tag + timestamp, and never reuse an existing dir (two
@@ -417,7 +438,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 "Research budget used. Do not call tools. Write the COMPLETE driver now, "
                 "in one ```c block, using what you found."})
         content, calls, last, looped = "", [], None, False
-        for ch in client.chat(model=cfg.model, messages=messages, tools=tools_now, stream=True,
+        for ch in _safe_stream(client, messages, model=cfg.model, tools=tools_now,
                               options={"temperature": 0, "seed": 42, "num_ctx": cfg.num_ctx,
                                        "num_predict": NUM_PREDICT, "repeat_penalty": 1.05,
                                        "repeat_last_n": 128}):
