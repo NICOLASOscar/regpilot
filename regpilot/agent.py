@@ -539,6 +539,23 @@ def _sure_renames(names: list[str], header: str) -> dict[str, str]:
     return out
 
 
+_STD_CAPS = re.compile(r"^(U?INT\d*_(MAX|MIN)|SIZE_MAX|NULL|EOF|CHAR_BIT|BIT\d*|HAL_\w+|__\w+)$")
+
+
+def _unknown_consts(code: str, header: str) -> list[str]:
+    """ALL_CAPS names with an underscore used by the code but defined neither by the header
+    nor by the code itself (the model invented a register/bit name): caught before the
+    compile so the attempt is not burnt. Comments and string literals are ignored."""
+    body = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
+    body = re.sub(r"//[^\n]*", "", body)
+    body = re.sub(r'"(?:\\.|[^"\\])*"', '""', body)
+    known = set(re.findall(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b", header))
+    known |= set(re.findall(r"#\s*define\s+(\w+)", body))
+    known |= set(re.findall(r"\b([A-Z]\w*)\s*(?:=|,|\})", body))     # enum members
+    used = set(re.findall(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b", body))
+    return sorted(n for n in used - known if not _STD_CAPS.match(n) and not n.endswith("_H"))
+
+
 def _apply_renames(code: str, renames: dict[str, str]) -> str:
     if not renames:
         return code
@@ -751,6 +768,9 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             "For single-byte register access call these helpers; the harness already provides them, "
             "do NOT redefine them (never write &CONSTANT):\n"
             f"```c\n{_byte_helpers(component)}```\n"
+            "ALLOWED CONSTANTS (the ONLY register/bit/value names that exist; any other "
+            "UPPER_CASE name is a hallucination and will be rejected):\n"
+            + ", ".join(sorted(set(re.findall(r"^#define\s+(\w+)", header, re.M)))) + "\n"
             "IMPLEMENTATION CHECKLIST: each function must do exactly what its header comment says, "
             "every step, in that order:\n" + _checklist(contract, component) +
             "Start by searching the datasheet for what you need."},
@@ -764,6 +784,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     prev_truncated = ""
     prev_sig, prev_out, stalls = "", "", 0
     prev_code = ""
+    guard_rounds = 0
     api = _header_protos(ROOT / f"specs/{component}.h")
 
     while res.turns < max_turns and res.attempts < cfg.max_iterations:
@@ -891,6 +912,23 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 + "\nResend the COMPLETE fixed driver in one ```c block."})
             continue
         prev_sig, prev_code = sig, code
+        unknown = _unknown_consts(code, header)
+        if unknown:
+            fixes = _sure_renames(unknown, header)
+            if fixes:
+                code = _apply_renames(code, fixes)
+                entry["content"] = _apply_renames(entry["content"], fixes)
+                prev_sig, prev_code = _code_sig(code), code
+                unknown = [n for n in unknown if n not in fixes]
+        if unknown and guard_rounds < 2:
+            guard_rounds += 1
+            res.tool_calls["guard_rejects"] = guard_rounds
+            say(f"   unknown constants {unknown} -> rejected before compile")
+            messages.append({"role": "user", "content":
+                "Rejected BEFORE compiling (no attempt used): these names are defined nowhere: "
+                + ", ".join(unknown) + ".\n" + "\n".join(_header_names_for(unknown, header))
+                + "\nUse only names from the header, then resend the COMPLETE driver in one ```c block."})
+            continue
         res.attempts += 1
         ok, out = harness.check(code, res.attempts)
         if harness.renames:

@@ -224,3 +224,10 @@ def test_harness_respells_sure_header_names(tmp_path):
     assert not ok and h.renames == {"REG_VERSION": "SX1272_REG_VERSION"}
     assert "REG_VERSION -> SX1272_REG_VERSION" in out and "undeclared" not in out
     assert "hal_spi_read(SX1272_REG_VERSION" in (tmp_path / "sx1272.attempt1.c").read_text()
+
+
+def test_unknown_consts_guard():
+    from regpilot import agent
+    hdr = "#define SX1272_REG_RSSI_VALUE 0x1B\n#define SX1272_OK 0\n"
+    code = "#define MY_X 1\nint f(){ return SX1272_REG_RSSI + SX1272_REG_RSSI_VALUE + MY_X + SX1272_OK; } // FOO_BAR\n"
+    assert agent._unknown_consts(code, hdr) == ["SX1272_REG_RSSI"]
