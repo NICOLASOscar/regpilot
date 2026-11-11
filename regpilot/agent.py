@@ -372,6 +372,41 @@ def _failing_names(test_output: str, contract: dict[str, str]) -> list[str]:
     return names
 
 
+_CHECK_FAIL = re.compile(r"^[ \t]*FAIL (test_\w+):(\d+): (.*)$", re.M)
+
+
+def _fail_streaks(test_output: str, streaks: dict[str, int]) -> dict[str, int]:
+    """Failed checks ('test_x:LINE') -> consecutive attempts they have failed, given the
+    previous counts. A run that did not finish (compile error, hang, crash) has no RESULT
+    line and leaves the counts unchanged."""
+    if not re.search(r"^RESULT ", test_output, re.M):
+        return streaks
+    return {f"{t}:{ln}": streaks.get(f"{t}:{ln}", 0) + 1
+            for t, ln, _ in _CHECK_FAIL.findall(test_output)}
+
+
+def _persistent_fails(test_output: str, streaks: dict[str, int], contract: dict[str, str],
+                      component: str, limit: int = 6) -> str:
+    """Older feedback is elided from the history, so the model cannot see that the check it
+    'fixed' fails again: it rewrites other code (or rereads the same page) while the same
+    checks fail for attempts in a row. Name them, with the function under test."""
+    lines = []
+    for t, ln, msg in _CHECK_FAIL.findall(test_output):
+        n = streaks.get(f"{t}:{ln}", 0)
+        if n < 2:
+            continue
+        cands = [c for c in contract if t[5:] == c or t[5:].startswith(c + "_")]
+        fn = f"{component}_{max(cands, key=len)}" if cands else t
+        lines.append((n, f"- {fn}: {msg.strip()} (failed {n} attempts in a row)"))
+    if not lines:
+        return ""
+    lines.sort(key=lambda x: -x[0])
+    return ("STILL FAILING: these checks also failed in your previous attempt, so your last "
+            "changes did not fix them. Change the code of the named function for EACH of them "
+            "(what it writes, stores in the struct, or returns):\n"
+            + "\n".join(line for _, line in lines[:limit]) + "\n")
+
+
 def _contract_regs(doc: str, regs: dict[str, int]) -> list[str]:
     """Header register constants named by a contract line: 'RegIrqFlags' -> *_REG_IRQ_FLAGS
     by name, else by the address written right after it ('RegFoo (0x25)', 'RegFoo=0x00')."""
@@ -1010,6 +1045,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     prev_truncated = ""
     prev_sig, prev_out, stalls = "", "", 0
     prev_code = ""
+    streaks: dict[str, int] = {}   # failed check -> consecutive attempts failing
     guard_rounds = 0
     api = _header_protos(ROOT / f"specs/{component}.h")
 
@@ -1204,10 +1240,12 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             res.success = True
             break
         budget = FIX_BUDGET
+        streaks = _fail_streaks(out, streaks)
         messages.append({"role": "user", "content":
             f"Test harness output for attempt {res.attempts}:\n```\n{out}\n```\n"
             + _failing_contract(out, contract, component)
-            + _contract_reg_hints(out, prev_code, header, contract, component) +
+            + _contract_reg_hints(out, prev_code, header, contract, component)
+            + _persistent_fails(out, streaks, contract, component) +
             "Find the cause in the datasheet if needed, then resend the COMPLETE fixed driver "
             "in one ```c block."})
 
