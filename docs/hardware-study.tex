@@ -314,6 +314,55 @@ redéfinies, constantes inventées ou mal orthographiées), et ce problème a pe
 d'erreur ajoutés au harnais. Les huit correctifs n'ont pas fait passer le taux de réussite au-dessus de 0/9~; avec une
 seule exécution par état du harnais, on ne peut pas dire s'ils ont amélioré quoi que ce soit.
 
+\subsection{SX1272 sur le M2 8~Go (nuit du 2026-11-10 au 2026-11-11)}
+Le même montage (Qwen3~4B Instruct-2507 Q4\_K\_M, 8~tentatives maximum) a été relancé 6~fois de 23\,h\,02 à 03\,h\,00,
+avec le banc complet de 14~tests (90~vérifications). Là encore \textbf{aucune exécution n'a réussi (0/6)}. Quatre correctifs
+du harnais ont été commités entre les exécutions (tous dans \code{regpilot/agent.py} et ses tests)~; chaque état du
+harnais n'a donc été mesuré qu'une fois.
+
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}rrrrrl@{}}
+\toprule
+Exéc. & Tentatives & Durée (s) & Tokens générés & tok/s & Dernier résultat \\
+\midrule
+1 & 8 & 2865 & \num{32481} & 11,4 & 7/14 tests (69/90 vérif.) \\
+2 & 8 & 2961 & \num{32553} & 11,1 & 8/14 tests (70/90) \\
+3 & 8 & 2779 & \num{29738} & 10,8 & 6/14 tests (71/90) \\
+4 & 8 & 2306 & \num{25475} & 11,1 & 9/14 tests (82/90) \\
+5 & 8 & 2814 & \num{32206} & 11,5 & compilation (pointeur incompatible) \\
+6 & 8 & 2802 & \num{31655} & 11,4 & blocage (\code{set\_mode\_transitions}, 10~s) \\
+\bottomrule
+\end{tabular}
+\caption{Exécutions SX1272 sur le M2 8~Go, nuit du 10 au 11 novembre, dans l'ordre chronologique. Le débit est
+\code{tokens\_gen / llm\_seconds} de \code{result.json}. Le dernier résultat est celui de la tentative~8.}
+\end{table}
+
+Le débit vaut \SI{11.2}{tok/s} en moyenne pondérée (\num{184108} tokens en \SI{16398}{s} d'inférence), de
+\SIrange{10.8}{11.5}{tok/s} selon l'exécution, soit un peu moins que les \SI{12.7}{tok/s} de la nuit précédente. Une
+exécution dure de \SI{2306}{s} à \SI{2961}{s} (\SIrange{38}{49}{min}), contre \SIrange{1284}{1722}{s} avant~: les
+prompts sont plus longs (27 à 31~tours d'outils contre 11 pour la seule exécution mesurée du même modèle à 11\,h\,36,
+\SI{1478}{s}, 8~tentatives, échec de compilation, \SI{11.7}{tok/s}), mais nous n'avons pas mesuré ce qui explique la baisse de débit.
+
+D'après les analyses de la boucle, chaque correctif visait une cause relevée dans la trace de l'exécution précédente~:
+(1)~un indice de garde-fou qui proposait une constante inexistante (\code{SX1272\_E\_TIMEOUT})~;
+(2)~le modèle conservait les mêmes valeurs fausses de \code{RegFr*} et relançait la même recherche de formule à chaque
+tentative~; (3)~le calcul de \code{Frf} débordait sur 32~bits (\code{RegFrMsb}\,=\,0x00 attendu 0xD9), sans avertissement du
+compilateur~; (4)~\code{sx1272\_tx}/\code{rx} lisait \code{RegIrqFlagsMask} (0x11) au lieu de \code{RegIrqFlags} (0x12)
+(les 12~vérifications de \code{tx\_packet}, \code{rx\_packet\_success} et \code{rx\_crc} échouaient aux 8~tentatives).
+Les résultats suivants sont cohérents avec un effet des correctifs~3 et~4 : après le correctif~3, la trace de l'exécution~3
+montre \code{Frf} correct dès la tentative~3~; après le correctif~4, l'exécution~4 atteint le meilleur score de la nuit
+(9/14 tests, 82/90 vérifications, contre 69 à 71 sur 90 avant). Avec une exécution par état, la variance entre
+exécutions n'est pas estimée, et les exécutions~5 et~6, qui suivent, régressent (échec de compilation, puis blocage) sans
+qu'un correctif ait été testé sur elles (plafond de correctifs atteint). Nous ne concluons donc pas à une amélioration établie.
+
+\subsection{SX1272 avec Qwen3~8B sur le M2 8~Go : échec d'infrastructure}
+Entre 10\,h\,44 et 11\,h\,26 le 2026-11-10, la boucle a lancé 11~exécutions avec \code{qwen3:8b} sur le M2. Toutes
+(0/11) ont été interrompues par le garde-fou de vitesse (\og LLM SERVER TOO SLOW\fg) après \SIrange{181}{192}{s} et
+\numrange{16}{18} tokens générés, soit \SIrange{0.08}{0.10}{tok/s} (seuil~: \SI{1.0}{tok/s}), avec 0~tentative de
+compilation et 0~token de code. Chaque exécution dure \SIrange{208}{275}{s} au total. L'analyse automatique a conclu
+à chaque fois à un problème d'infrastructure et n'a modifié aucun code~; nous n'avons pas mesuré la cause (la mémoire
+unifiée de 8~Go est une hypothèse, non vérifiée). Cela ne permet de tirer aucune conclusion sur la capacité du 8B à écrire le driver.
+
 \section{Discussion}
 Ces deux échecs indiquent des besoins matériels concrets :
 \begin{itemize}
