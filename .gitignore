@@ -9,6 +9,7 @@ datasheets/*.pdf
 # index vectoriel local
 .chroma/
 data/
+!docs/data/
 # config locale (peut contenir des chemins perso)
 config.yaml
 # sorties de l'agent
