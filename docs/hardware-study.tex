@@ -363,6 +363,76 @@ compilation et 0~token de code. Chaque exécution dure \SIrange{208}{275}{s} au 
 à chaque fois à un problème d'infrastructure et n'a modifié aucun code~; nous n'avons pas mesuré la cause (la mémoire
 unifiée de 8~Go est une hypothèse, non vérifiée). Cela ne permet de tirer aucune conclusion sur la capacité du 8B à écrire le driver.
 
+\section{Mesures préliminaires sur RTX~3060 12~Go}\label{sec:rtx3060}
+Une troisième machine, celle d'un ami, est accessible via Tailscale~: un PC Windows avec une RTX~3060 de 12~Go de VRAM
+et Ollama~0.40.16 (le M2 tourne en 0.40.15~: écart de version mineur, dont nous n'avons pas mesuré l'effet). Ollama y est configuré avec
+\code{OLLAMA\_KV\_CACHE\_TYPE=q8\_0}, \code{OLLAMA\_FLASH\_ATTENTION=1}, \code{OLLAMA\_MAX\_LOADED\_MODELS=1} et
+\code{OLLAMA\_HOST=0.0.0.0}, l'accès étant restreint au réseau Tailscale par le pare-feu (port~11434). Le cache KV en q8
+diffère donc du f16 utilisé sur la GTX~1050~Ti (section~\ref{sec:compare}).
+
+\paragraph{Protocole du test rapide (mesures préliminaires).} Un \textbf{seul essai par modèle}, avec un prompt court
+(écrire en C une fonction CRC8), $T=0$, seed~1 (et non~42 comme ailleurs dans ce document), \code{num\_ctx}~$=8192$,
+\code{num\_predict}~$=300$, \code{think=false}. Les mesures ont été faites le 2026-11-11 depuis le serveur. Ce n'est pas le
+protocole de la section~\ref{sec:compare} : ni les tâches de \code{bench/tasks.yaml}, ni les 3~répétitions, ni les
+contextes longs.
+
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Modèle (Q4\_K\_M) & Génération & VRAM & Chargement & Prompt$^\dagger$ & Taux de réussite & Puissance \\
+ & (tok/s) & (Go) & (s) & (tok/s) & & \\
+\midrule
+Qwen3 4B Instruct-2507 & 88,0 & 3,3 & 1,6  & 244 & \textcolor{orange!80!black}{à mesurer} & \textcolor{orange!80!black}{à mesurer} \\
+Qwen3 8B               & 53,2 & 5,6 & 7,3  & 128 & \textcolor{orange!80!black}{à mesurer} & \textcolor{orange!80!black}{à mesurer} \\
+Qwen3 14B              & 32,8 & 9,7 & 20,0 & 4   & \textcolor{orange!80!black}{à mesurer} & \textcolor{orange!80!black}{à mesurer} \\
+\bottomrule
+\end{tabular}
+\caption{Test rapide sur RTX~3060 12~Go, un essai par modèle, entièrement en VRAM (aucun débordement sur le CPU).
+La marge de VRAM du 14B est d'environ \SI{2}{Go} sur 12.
+$^\dagger$Vitesse de lecture du prompt \textbf{indicative et non fiable} : le prompt est très court et le modèle vient d'être
+chargé (le \SI{4}{tok/s} du 14B en est un symptôme, pas un débit réel). La puissance sera mesurée avec \code{nvidia-smi}.}
+\label{tab:rtx3060}
+\end{table}
+
+\paragraph{Comparaison avec le M2 8~Go.} Les valeurs du M2 viennent des sections précédentes et ne sont pas mesurées
+avec le même protocole que la RTX~3060 (le M2 : \code{bench/speed.py} et exécutions de l'agent~; la RTX~3060 : prompt court).
+Le tableau~\ref{tab:m2_vs_3060} ne donne donc qu'un ordre de grandeur.
+
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}llrrl@{}}
+\toprule
+Modèle & Plateforme & Génération & Mémoire & Statut \\
+ & & (tok/s) & (Go) & \\
+\midrule
+Qwen3 4B & M2 8~Go & $\approx$16 & 3,8 & utilisable \\
+Qwen3 4B & RTX~3060 12~Go & 88,0 & 3,3 & utilisable, $\approx$5 fois plus rapide \\
+\addlinespace
+Qwen3 8B & M2 8~Go & \numrange{0.08}{0.10} & --- & inutilisable (11~avortées) \\
+Qwen3 8B & RTX~3060 12~Go & 53,2 & 5,6 & utilisable \\
+\addlinespace
+Qwen3 14B & M2 8~Go & --- & --- & impossible \\
+Qwen3 14B & RTX~3060 12~Go & 32,8 & 9,7 & utilisable \\
+\bottomrule
+\end{tabular}
+\caption{Mac M2 8~Go contre RTX~3060 12~Go. Mémoire : mémoire unifiée sur le M2, VRAM sur la RTX~3060 ; pour le 8B sur le M2, la
+mémoire n'a pas été mesurée (swap suspecté, non vérifié). Le $\approx$16~tok/s du M2 pour le 4B est un ordre de grandeur ; selon le
+protocole, nous avons mesuré \SIrange{20}{27}{tok/s} (\code{bench/speed.py}) et \SIrange{11}{16}{tok/s} (exécutions de l'agent SX1272).
+Face à ces \SIrange{20}{27}{tok/s}, le rapport avec les \SI{88}{tok/s} de la RTX~3060 serait plutôt de 3 à 4.}
+\label{tab:m2_vs_3060}
+\end{table}
+
+\paragraph{Ce que ces mesures montrent.} Sur la RTX~3060, le 8B (\SI{53.2}{tok/s}) et le 14B (\SI{32.8}{tok/s}) tiennent
+entièrement en VRAM et génèrent à un débit utilisable, alors que le 8B est hors de portée du M2 8~Go
+(section~\ref{sec:full_runs}, sous-section sur Qwen3~8B) et le 14B impossible. Le 4B y est environ 5~fois plus rapide
+que sur le M2 d'après ce test rapide.
+
+\paragraph{Réserves.} (1)~Un seul essai par modèle, sans répétition~: la variance est inconnue. (2)~Prompt court
+et \num{300}~tokens générés au plus~: le comportement avec les contextes de 4000 à 8000~tokens de l'agent (cache KV, ralentissement)
+n'est pas mesuré. (3)~Les débits de lecture du prompt ne sont pas exploitables. (4)~Rien n'indique, à ce stade, que le 8B ou le
+14B écrive mieux le driver : \textbf{les exécutions complètes SX1272 et BME280 sur la RTX~3060 n'ont pas encore eu lieu}.
+Les taux de réussite, les itérations, les temps par tâche et la puissance (\code{nvidia-smi}) restent à mesurer avec le
+protocole complet (3~répétitions, tâches de \code{bench/tasks.yaml}).
+
 \section{Discussion}
 Ces deux échecs indiquent des besoins matériels concrets :
 \begin{itemize}
