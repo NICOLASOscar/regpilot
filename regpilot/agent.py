@@ -355,17 +355,87 @@ def _checklist(contract: dict[str, str], component: str) -> str:
 
 def _failing_contract(test_output: str, contract: dict[str, str], component: str, limit: int = 4) -> str:
     """Contract lines of the functions whose tests fail (test name starts with the function name)."""
-    names = []
-    for t in re.findall(r"\[(?:CRASH|HANG|FAIL)\] (\w+)", test_output):
-        cands = [n for n in contract if t == n or t.startswith(n + "_")]
-        if cands:
-            n = max(cands, key=len)
-            if n not in names:
-                names.append(n)
+    names = _failing_names(test_output, contract)
     if not names:
         return ""
     return ("REQUIRED BEHAVIOUR of the failing functions (from the header; implement every step, in order):\n"
             + "".join(f"- {component}_{n}: {contract[n]}\n" for n in names[:limit]))
+
+
+def _failing_names(test_output: str, contract: dict[str, str]) -> list[str]:
+    """Contract function names whose test failed, crashed or hung, in test order."""
+    names = []
+    for t in re.findall(r"\[(?:CRASH|HANG|FAIL)\] (\w+)", test_output):
+        cands = [n for n in contract if t == n or t.startswith(n + "_")]
+        if cands and (n := max(cands, key=len)) not in names:
+            names.append(n)
+    return names
+
+
+def _contract_regs(doc: str, regs: dict[str, int]) -> list[str]:
+    """Header register constants named by a contract line: 'RegIrqFlags' -> *_REG_IRQ_FLAGS
+    by name, else by the address written right after it ('RegFoo (0x25)', 'RegFoo=0x00')."""
+    by_name = {re.sub(r"^\w+?_REG_", "", n): n for n in regs}
+    out = []
+    for m in re.finditer(r"\bReg([A-Z]\w*?)(?=\W|$)(\s*(?:\(\s*|=(?!=)\s*|\s)0[xX]([0-9a-fA-F]{1,2})\b)?", doc):
+        snake = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", m.group(1)).upper()
+        name = by_name.get(snake)
+        if not name and m.group(3):
+            addr = int(m.group(3), 16)
+            name = next((n for n, v in regs.items() if v == addr), None)
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def _contract_reg_hints(test_output: str, code: str, header: str, contract: dict[str, str],
+                        component: str, limit: int = 5) -> str:
+    """A failing function that never touches a register its header doc names usually
+    accesses a look-alike one instead (IRQ_FLAGS_MASK for IRQ_FLAGS, FIFO_ADDR_PTR for
+    FIFO); the test then only says 'tx failed', and the model rereads the datasheet."""
+    regs = {n: int(v, 16) for n, v in re.findall(
+        r"^#define\s+(\w+?_REG_\w+)\s+0[xX]([0-9a-fA-F]+)\b", header, re.M)}
+    defs = _func_defs(re.sub(r"//[^\n]*", "", code))
+
+    def used(fn: str, seen: set) -> set:
+        seen.add(fn)
+        body = defs.get(fn, "")
+        names = set(re.findall(r"\b\w+?_REG_\w+\b", body))
+        for callee in set(re.findall(r"\b(\w+)\s*\(", body)) & set(defs) - seen:
+            names |= used(callee, seen)   # a helper the function calls counts too
+        return names
+
+    lines = []
+    for n in _failing_names(test_output, contract):
+        fn = f"{component}_{n}"
+        if fn not in defs:
+            continue
+        mine = set(re.findall(r"\b\w+?_REG_\w+\b", defs[fn])) & set(regs)
+        have = used(fn, set())
+        lits = {int(x, 16) for x in re.findall(
+            r"\b(?:rd|wr|hal_\w+)\s*\(\s*0[xX]([0-9a-fA-F]+)\b", defs[fn])}
+
+        def alike(r: str) -> list[str]:
+            return [u for u in mine if u != r and (u.startswith(r + "_") or r.startswith(u + "_"))]
+
+        # reached only through a helper still counts as missing when the function itself
+        # accesses a look-alike register (polls IRQ_FLAGS_MASK, then calls clear_irq)
+        missing = [r for r in _contract_regs(contract[n], regs)
+                   if r not in mine and regs[r] not in lits and (r not in have or alike(r))]
+        if not missing:
+            continue
+        alike_used = sorted({u for r in missing for u in alike(r)} - set(missing))
+        line = (f"- {fn}: its header doc names " + ", ".join(f"{r} (0x{regs[r]:02X})" for r in missing)
+                + ", but your function body never uses " + ("it" if len(missing) == 1 else "them"))
+        if alike_used:
+            line += ("; it uses " + ", ".join(f"{u} (0x{regs[u]:02X})" for u in alike_used)
+                     + (" instead, which is a DIFFERENT register" if len(alike_used) == 1
+                        else " instead, which are DIFFERENT registers"))
+        lines.append(line + ".")
+    if not lines:
+        return ""
+    return ("REGISTERS NAMED IN THE HEADER CONTRACT THAT YOUR FUNCTION NEVER USES (a wrong "
+            "register gives wrong values or a status bit that never appears):\n" + "\n".join(lines[:limit]) + "\n")
 
 
 def _hal_for_bus(hal: str, bus: str) -> str:
@@ -1136,7 +1206,8 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         budget = FIX_BUDGET
         messages.append({"role": "user", "content":
             f"Test harness output for attempt {res.attempts}:\n```\n{out}\n```\n"
-            + _failing_contract(out, contract, component) +
+            + _failing_contract(out, contract, component)
+            + _contract_reg_hints(out, prev_code, header, contract, component) +
             "Find the cause in the datasheet if needed, then resend the COMPLETE fixed driver "
             "in one ```c block."})
 
