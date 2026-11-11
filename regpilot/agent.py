@@ -254,9 +254,56 @@ class Harness:
         warn = [l for l in cp.stderr.splitlines() if "warning" in l][:5]
         if warn:
             out += "\nCOMPILER WARNINGS:\n" + "\n".join(warn)
+        if not ok:   # a wrapped product gives wrong register values with no compiler warning
+            inc_note = _overflow_hints(code, (ROOT / f"specs/{self.c}.h").read_text()) + inc_note
         if inc_note:   # kept within the budget: long test output must not cut the notes
             out = out[:MAX_FEEDBACK_CHARS - len(inc_note) - 1] + "\n" + inc_note
         return ok, out[:MAX_FEEDBACK_CHARS]
+
+
+_DECL32 = re.compile(r"\b(?:u?int32_t|unsigned\s+int|unsigned|int)\s+\**\s*([A-Za-z_]\w*)\s*[,;=)\[]")
+_BIG_CONST = r"(?:\(\s*1[uU]?\s*<<\s*\d+\s*\)|1[uU]?\s*<<\s*\d+|0[xX][0-9a-fA-F]+[uU]?|\d+[uU]?)(?![\w.])"
+_MUL32 = re.compile(rf"([A-Za-z_][\w.>\-]*)\s*\*\s*({_BIG_CONST})|(?<![\w)])({_BIG_CONST})\s*\*\s*([A-Za-z_][\w.>\-]*)")
+_WIDE = re.compile(r"uint64_t|long\s+long|\d[uU]?[lL]{2}\b|double|float")
+
+
+def _const_value(text: str) -> int:
+    t = re.sub(r"[\s()uU]", "", text)
+    try:
+        if "<<" in t:
+            a, b = t.split("<<")
+            return int(a) << int(b)
+        return int(t, 16) if t[:2] in ("0x", "0X") else int(t, 10)
+    except ValueError:
+        return 0
+
+
+def _overflow_hints(code: str, header: str = "", limit: int = 2) -> str:
+    """Flag `x * K` where x is a 32-bit variable and K >= 2^16: the product is computed in
+    32 bits and silently wraps, so the register values come out wrong with no warning.
+    Small models then re-read the (correct) formula forever instead of widening the type."""
+    names = set(_DECL32.findall(re.sub(r"//[^\n]*|/\*.*?\*/", "", header + "\n" + code, flags=re.S)))
+    hits = []
+    for no, line in enumerate(code.splitlines(), 1):
+        line = re.sub(r"//.*|/\*.*?\*/", "", line)
+        if _WIDE.search(line):
+            continue
+        for m in _MUL32.finditer(line):
+            var, k = (m.group(1), m.group(2)) if m.group(1) else (m.group(4), m.group(3))
+            base = re.split(r"->|\.", var)[-1]
+            if base not in names or _const_value(k) < 1 << 16:
+                continue
+            bits = 32 + (_const_value(k).bit_length() - 1)
+            hits.append(f"- line {no}: `{m.group(0).strip()}`: {var} is a 32-bit integer, so this product is "
+                        f"computed in 32 bits and can need ~{bits} bits: it WRAPS silently before any "
+                        f"division, giving wrong values. Cast one operand to uint64_t first "
+                        f"(`(uint64_t){var} * ...`), then convert the final result back.")
+            break
+        if len(hits) >= limit:
+            break
+    if not hits:
+        return ""
+    return "INTEGER OVERFLOW (your formula may be right; the arithmetic type is too small):\n" + "\n".join(hits) + "\n"
 
 
 def _header_protos(header: Path) -> dict[str, str]:
