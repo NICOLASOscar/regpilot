@@ -1072,6 +1072,53 @@ def _byteswap_hints(test_output: str) -> str:
               "at the lower register address, the word is buf[i] | (buf[i+1] << 8).\n")
 
 
+_GOT_WANT = re.compile(r"=\s*(-?\d+)\s*,\s*want\s+(-?\d+)\b")
+_ADDED_LITERAL = re.compile(r"(?:([-+])\s*)?\b(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*\b(?!\s*[*/%<>.\[])")
+
+
+def _offset_hints(test_output: str, code: str, contract: dict[str, str], component: str,
+                  limit: int = 3) -> str:
+    """A failing 'X = got, want W' check where got - want (exactly, or modulo 2^8 / 2^16 for a
+    wrapped 8/16-bit result) is a constant the function under test adds or subtracts. In
+    sx1272-20261112-122131 `rx->rssi = -157 + rssi_val;` gave 'rx rssi = 59, want -40' for
+    attempts 2-8 (59 - -40 = 99 = -157 mod 256): the model reread the same datasheet page
+    every attempt and never touched that line. Point at the line and its constant."""
+    defs = _func_defs(re.sub(r"//[^\n]*|/\*.*?\*/", "", code, flags=re.S))
+    lines = []
+    for t, _, msg in _CHECK_FAIL.findall(test_output):
+        m = _GOT_WANT.search(msg)
+        cands = [c for c in contract if t[5:] == c or t[5:].startswith(c + "_")]
+        if not m or not cands:
+            continue
+        got, want = int(m.group(1)), int(m.group(2))
+        diffs = {got - want + k for k in (0, 256, -256, 65536, -65536)}
+        fn = f"{component}_{max(cands, key=len)}"
+        body = defs.get(fn, "")
+        body += "".join(defs[c] for c in set(re.findall(r"\b(\w+)\s*\(", body)) - {fn} if c in defs)
+        for stmt in re.findall(r"[^;{}]*[-+][^;{}]*;", body):
+            if not re.search(r"[^=!<>]=[^=]|\breturn\b", stmt):
+                continue
+            for sign, lit in _ADDED_LITERAL.findall(stmt):
+                c = int(lit, 0) * (-1 if sign == "-" else 1)
+                if not sign and not re.search(r"\b" + lit + r"\w*\s*\+", stmt):
+                    continue   # a literal that is not added or subtracted
+                if abs(c) < 2 or c not in diffs:
+                    continue
+                src = re.sub(r"\s+", " ", stmt).strip()
+                line = (f"- {fn}: {msg.strip()}: got - want = {got} - ({want}) = {got - want}"
+                        + (f", which is {c} once wrapped to {8 if abs(c - got + want) == 256 else 16} bits"
+                           if c != got - want else "")
+                        + f": exactly the constant {sign}{lit} in `{src}`. The test expects the "
+                          "value WITHOUT this term: check whether the register already holds the "
+                          "final value, or whether this offset belongs to a different register.")
+                if line not in lines:
+                    lines.append(line)
+    if not lines:
+        return ""
+    return ("CONSTANT OFFSET: these results are off by exactly a constant your code adds:\n"
+            + "\n".join(lines[:limit]) + "\n")
+
+
 def _result_line(test_output: str) -> str:
     c = re.search(r"^\[(?:CRASH|HANG)\] .*?:[^,\n]*", test_output, re.M)
     if c:
@@ -1364,7 +1411,9 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 "so it fails with the SAME errors. You must change the code itself.\n"
                 + ("\n".join(h for h in (_stall_hints(prev_out, component),
                                           _bounds_hints(prev_out, prev_code).rstrip(),
-                                          _byteswap_hints(prev_out).rstrip()) if h)
+                                          _byteswap_hints(prev_out).rstrip(),
+                                          _offset_hints(prev_out, prev_code, contract,
+                                                        component).rstrip()) if h)
                    or "- Read each compiler error and fix that exact line.")
                 + "\nResend the COMPLETE fixed driver in one ```c block."})
             continue
@@ -1430,6 +1479,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             feedback
             + _bounds_hints(out, prev_code)
             + _byteswap_hints(out)
+            + _offset_hints(out, prev_code, contract, component)
             + _failing_contract(out, contract, component)
             + _contract_reg_hints(out, prev_code, header, contract, component)
             + _store_hints(out, prev_code, header, contract, component)
