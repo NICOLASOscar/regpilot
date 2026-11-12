@@ -1404,6 +1404,87 @@ def _register_reads(code: str, header: str = "") -> list[tuple[int, int]]:
     return sorted(set(reads))
 
 
+_C_SIZES = {"uint8_t": 1, "int8_t": 1, "char": 1, "uint16_t": 2, "int16_t": 2, "short": 2,
+            "uint32_t": 4, "int32_t": 4, "int": 4, "long": 8, "uint64_t": 8, "int64_t": 8}
+
+
+def _decl_size(name: str, src: str) -> int | None:
+    """Byte size of variable/member `name` from its declaration in `src` (None if not found)."""
+    types = "|".join(sorted(_C_SIZES, key=len, reverse=True))
+    m = re.search(rf"\b({types})\s+(?:[\w\s,]*?,\s*)?\**\s*{re.escape(name)}\s*[,;=)\[]", src)
+    return _C_SIZES[m.group(1)] if m else None
+
+
+def _short_read_hints(test_output: str, code: str, component: str, header: str = "") -> str:
+    """Flag 1-byte bus reads whose destination is wider than one byte.
+
+    qwen3:4b read every 16-bit BME280 trimming word as rd(addr, reg, (uint8_t *)&word) and the
+    8 data registers as rd(addr, reg, buf8): the helper reads ONE register, so only the low byte
+    was filled (got 69, want 28485 = 0x6F45) and the 'one burst' check failed, for 8 attempts."""
+    if "FAIL" not in test_output or test_output.startswith("COMPILATION FAILED"):
+        return ""
+    no_attr = lambda c: re.sub(r"__attribute__\s*\(\(.*?\)\)\s*", "", c)
+    code = no_attr(code)
+    src = no_attr(_inject_helpers(code, component))
+    # 1-byte readers: function name -> (buffer parameter index, parameter count, HAL function)
+    readers: dict[str, tuple[int, int, str]] = {}
+    for name, body in _func_defs(src).items():
+        head = body.split("{", 1)[0]
+        params = [re.findall(r"\w+", x)[-1] for x in head[head.find("(") + 1:].split(",")
+                  if re.findall(r"\w+", x)]
+        for c in re.finditer(r"\b(hal_(?:i2c|spi)_read)\s*(?=\()", body):
+            a = _c_args(body, c.end())
+            buf = re.sub(r"^\([\w\s]+\*\s*\)\s*", "", a[-2]) if a and len(a) >= 3 else ""
+            if a and len(a) >= 3 and a[-1] == "1" and buf in params:
+                readers[name] = (params.index(buf), len(params), c.group(1))
+    hal = next((h for _, _, h in readers.values()), "hal_spi_read" if BUS.get(component) == "SPI"
+               else "hal_i2c_read")
+    hits, arr_hits = [], []   # whole-buffer reads first: they also break 'one burst' checks
+    for fname, body in _func_defs(code).items():
+        arrays = {n: int(v, 0) for n, v in re.findall(
+            r"\b(?:u?int8_t|(?:unsigned\s+)?char)\s+(\w+)\s*\[\s*(0x[0-9A-Fa-f]+|\d+)\s*\]", body)}
+        calls, multi = [], set()   # multi: buffers also filled by a multi-byte or offset read
+        for c in re.finditer(r"\b(\w+)\s*(?=\()", body):
+            name, a = c.group(1), _c_args(body, c.end())
+            if not a or name == fname:
+                continue
+            if name in readers and readers[name][1] == len(a):
+                buf = a[readers[name][0]]
+            elif name.startswith("hal_") and name.endswith("_read") and len(a) >= 3:
+                buf = a[-2]
+                if a[-1] != "1":
+                    multi.add(buf)
+                    continue
+            else:
+                continue
+            multi.update(x for t in re.findall(r"&\s*(\w+)\s*\[\s*[^0\s]|\b(\w+)\s*\+", buf) for x in t if x)
+            calls.append((f"{name}({', '.join(a)})", buf))
+        for call, buf in calls:
+            m = re.fullmatch(r"\(\s*(?:const\s+)?(?:uint8_t|unsigned\s+char|char)\s*\*\s*\)\s*&\s*\(?([\w.\->]+)\)?", buf)
+            if m:
+                var = re.findall(r"\w+", m.group(1))[-1]
+                size = _decl_size(var, body) or _decl_size(var, header)
+                if size != 1:
+                    hits.append(f"- `{call}`: {var} is "
+                                + (f"{size} bytes wide" if size else "wider than one byte")
+                                + "; only its first byte is read.")
+            elif arrays.get(buf, 1) > 1 and buf not in multi:
+                rest = f"{buf}[1]" if arrays[buf] == 2 else f"{buf}[1..{arrays[buf] - 1}]"
+                arr_hits.append(f"- `{call}`: {buf} has {arrays[buf]} bytes; only {buf}[0] is read, "
+                                f"{rest} keep garbage.")
+    hits = list(dict.fromkeys(arr_hits + hits))
+    if not hits:
+        return ""
+    who = ", ".join(f"{n}()" for n in readers) or f"{hal}(..., 1)"
+    first = "first_reg, buf, N" if "spi" in hal else "dev_addr, first_reg, buf, N"
+    return ("ONE-BYTE READS INTO WIDER DESTINATIONS: " + who + " reads exactly ONE register "
+            f"(length 1 passed to {hal}), so:\n" + "\n".join(hits[:6])
+            + (f"\n- ... and {len(hits) - 6} more like these." if len(hits) > 6 else "")
+            + f"\nTo read N consecutive registers make ONE call {hal}({first}) into a uint8_t "
+              "buf[N], then build each value from its bytes (byte order: see the datasheet "
+              "register table).\n")
+
+
 def _register_coverage_hints(test_output: str, code: str, header: str = "") -> str:
     """Tell the model which registers named by failing checks its code never reads.
 
@@ -1832,6 +1913,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 "so it fails with the SAME errors. You must change the code itself.\n"
                 + ("\n".join(h for h in (_stall_hints(prev_out, component),
                                           _bounds_hints(prev_out, prev_code).rstrip(),
+                                          _short_read_hints(prev_out, prev_code, component, header).rstrip(),
                                           _byteswap_hints(prev_out).rstrip(),
                                           _register_coverage_hints(prev_out, prev_code, header).rstrip(),
                                           _layout_hints(prev_out, prev_code, component, cfg).rstrip(),
@@ -1904,6 +1986,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             feedback
             + _lost_pass_hints(out, prev_code, passed)
             + _bounds_hints(out, prev_code)
+            + _short_read_hints(out, prev_code, component, header)
             + _byteswap_hints(out)
             + _register_coverage_hints(out, prev_code, header)
             + _layout_hints(out, prev_code, component, cfg)
