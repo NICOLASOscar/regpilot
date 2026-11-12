@@ -257,8 +257,8 @@ class Harness:
         if not ok:   # a wrapped product gives wrong register values with no compiler warning
             inc_note = _overflow_hints(code, (ROOT / f"specs/{self.c}.h").read_text()) + inc_note
         if inc_note:   # kept within the budget: long test output must not cut the notes
-            out = out[:MAX_FEEDBACK_CHARS - len(inc_note) - 1] + "\n" + inc_note
-        return ok, out[:MAX_FEEDBACK_CHARS]
+            out = _clip(out, MAX_FEEDBACK_CHARS - len(inc_note) - 1) + "\n" + inc_note
+        return ok, _clip(out, MAX_FEEDBACK_CHARS)
 
 
 _DECL32 = re.compile(r"\b(?:u?int32_t|unsigned\s+int|unsigned|int)\s+\**\s*([A-Za-z_]\w*)\s*[,;=)\[]")
@@ -949,6 +949,44 @@ def _bounds_hints(test_output: str, code: str) -> str:
     return ("OUT-OF-BOUNDS ACCESS (this is what crashed):\n" + "\n".join(hints[:4]) + "\n") if hints else ""
 
 
+def _clip(out: str, limit: int) -> str:
+    """out cut to limit chars, keeping its RESULT summary line: long failure lists used to
+    cut it off, so the attempt was ranked and reported as unfinished."""
+    if len(out) <= limit:
+        return out
+    m = re.search(r"^RESULT .*$", out, re.M)
+    if not m or m.end() <= limit:
+        return out[:limit]
+    return out[:max(0, limit - len(m.group(0)) - 7)].rsplit("\n", 1)[0] + "\n[...]\n" + m.group(0)
+
+
+_RESULT_COUNTS = re.compile(r"^RESULT (\d+)/\d+ tests passed \((\d+)/\d+ checks\)", re.M)
+
+
+def _score(test_output: str) -> tuple[int, int]:
+    """(tests passed, checks passed) of a test run; (-1, -1) if it did not finish
+    (compile error, hang, crash), which ranks it below any finished run."""
+    m = _RESULT_COUNTS.search(test_output)
+    return (int(m.group(1)), int(m.group(2))) if m else (-1, -1)
+
+
+def _regression_note(attempt: int, out: str, best_attempt: int, best_out: str,
+                     limit: int = 600) -> str:
+    """Feedback for an attempt that scored below the best one so far. Small models often
+    answer a single remaining failure with a from-scratch rewrite that breaks working
+    functions (sx1272-20261112-100220: 89/90 checks at attempt 5, then a rewrite with
+    magic numbers -> compile error, 0-3 tests until attempt 8). The harness puts the best
+    code back as the model's last answer and shows the failures of that code."""
+    head = out if len(out) <= limit else out[:limit].rsplit("\n", 1)[0] + "\n[...]"
+    return (f"Test harness output for attempt {attempt}:\n```\n{head}\n```\n"
+            f"REGRESSION: attempt {attempt} ({_result_line(out)}) is WORSE than your best "
+            f"attempt {best_attempt} ({_result_line(best_out)}): your changes broke code that "
+            f"worked. The harness DISCARDED attempt {attempt}; your previous message now holds "
+            f"the code of attempt {best_attempt} again. Start from THAT code, keep every "
+            "function that passes, and change only what its remaining failures need:\n"
+            f"```\n{best_out}\n```\n")
+
+
 def _result_line(test_output: str) -> str:
     c = re.search(r"^\[(?:CRASH|HANG)\] .*?:[^,\n]*", test_output, re.M)
     if c:
@@ -1085,6 +1123,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     prev_truncated = ""
     prev_sig, prev_out, stalls = "", "", 0
     prev_code = ""
+    best = None   # (score, attempt, code, output) of the best tested attempt so far
     streaks: dict[str, int] = {}   # failed check -> consecutive attempts failing
     guard_rounds = 0
     api = _header_protos(ROOT / f"specs/{component}.h")
@@ -1267,14 +1306,14 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             entry["content"] = _apply_renames(entry["content"], harness.renames)
         if restored:   # after the first line, which is the run's result signature
             head, _, rest = out.partition("\n")
-            out = (head + "\nNOTE: your answer left out " + ", ".join(restored) + "; the harness "
+            out = _clip(head + "\nNOTE: your answer left out " + ", ".join(restored) + "; the harness "
                    "kept your previous version of them (end of the file). Always resend the "
-                   "COMPLETE file with every function of the header.\n" + rest)[:MAX_FEEDBACK_CHARS]
+                   "COMPLETE file with every function of the header.\n" + rest, MAX_FEEDBACK_CHARS)
         if retyped:
             head, _, rest = out.partition("\n")
-            out = (head + "\nNOTE: the harness changed the return/parameter types of "
+            out = _clip(head + "\nNOTE: the harness changed the return/parameter types of "
                    + ", ".join(retyped) + " to the exact header prototypes (your parameter names "
-                   "kept). Copy the header prototypes exactly.\n" + rest)[:MAX_FEEDBACK_CHARS]
+                   "kept). Copy the header prototypes exactly.\n" + rest, MAX_FEEDBACK_CHARS)
         prev_out = out
         res.tests = _result_line(out)
         log(turn=res.turns, kind="test", attempt=res.attempts, ok=ok, output=out)
@@ -1283,9 +1322,23 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             res.success = True
             break
         budget = FIX_BUDGET
+        score = _score(out)
+        if best and score < best[0]:
+            # Regression: roll the history back to the best code and its failures.
+            _, best_att, best_code, best_out = best
+            say(f"   regression vs attempt {best_att} -> rolled back to its code")
+            res.tool_calls["rollbacks"] = res.tool_calls.get("rollbacks", 0) + 1
+            entry["content"] = f"```c\n{best_code.rstrip()}\n```"
+            prev_sig, prev_code, prev_out = _code_sig(best_code), best_code, best_out
+            feedback = _regression_note(res.attempts, out, best_att, best_out)
+            out = best_out
+        else:
+            if not best or score >= best[0]:
+                best = (score, res.attempts, prev_code, out)
+            feedback = f"Test harness output for attempt {res.attempts}:\n```\n{out}\n```\n"
         streaks = _fail_streaks(out, streaks)
         messages.append({"role": "user", "content":
-            f"Test harness output for attempt {res.attempts}:\n```\n{out}\n```\n"
+            feedback
             + _bounds_hints(out, prev_code)
             + _failing_contract(out, contract, component)
             + _contract_reg_hints(out, prev_code, header, contract, component)
