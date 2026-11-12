@@ -50,3 +50,20 @@ def test_formula_hint_quotes_compensation_page_ascii():
     assert "dig_T1<<1" in h.replace(" ", "") and "419430400" in h  # humidity tail from next page
     assert "\u2013" not in h
     assert _formula_hints("FAIL test_x:1: ctrl_hum (0xF2) = 0x04, want 1\n", "bme280", cfg) == ""
+
+
+def test_formula_hint_on_crash_inside_conversion_helper():
+    # rtx3060 bme280 run: a div-by-zero in compensate_P() aborted the tests before any value
+    # was compared, so no FAIL line named a quantity and the formulas were never quoted.
+    cfg = load_config(ROOT / "config.example.yaml")
+    main = Path.home() / "regpilot" / "data"
+    if not (cfg.path("data_dir") / "pages" / "bme280.json").exists() and (main / "pages" / "bme280.json").exists():
+        cfg.data_dir = str(main)
+    if not (cfg.path("data_dir") / "pages" / "bme280.json").exists():
+        import pytest
+        pytest.skip("datasheet pages not extracted")
+    crash = ("[CRASH] check_measurement: AddressSanitizer FPE -- the test program aborted here.\n"
+             "Your driver crashed in compensate_P() at bme280.c:26: an integer division (/ or %) by ZERO\n")
+    assert "4.2.3 Compensation formulas" in _formula_hints(crash, "bme280", cfg)
+    other = crash.replace("compensate_P", "bme280_init")
+    assert _formula_hints(other, "bme280", cfg) == ""

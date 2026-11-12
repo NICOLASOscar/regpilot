@@ -1583,6 +1583,7 @@ def _register_coverage_hints(test_output: str, code: str, header: str = "") -> s
 
 _QUANTITY_WORDS = re.compile(r"\b(temperature|pressure|humidity|t_fine|frequency|rssi|snr|power|"
                              r"current|voltage|altitude|compensat\w*|conversion)\b", re.I)
+_CRASH_FN = re.compile(r"^Your driver crashed in (\w+)\(\)", re.M)
 
 
 _LAYOUT_ROW = re.compile(r"(0x[0-9A-Fa-f]{2}(?:\[\d:\d\])?(?:\s*/\s*0x[0-9A-Fa-f]{2}(?:\[\d:\d\])?)?)\s*\n"
@@ -1647,6 +1648,9 @@ def _formula_hints(test_output: str, component: str, cfg: Config | None) -> str:
     Generic: picks the page whose section title mentions formulas/compensation/conversion and whose
     text contains the most failing quantity names; quoted verbatim with its page number."""
     fails = [l for l in _FAIL_RE.findall(test_output) if re.search(r"\bwant\b", l)]
+    # A crash (e.g. division by zero) inside a conversion helper aborts the run before any
+    # value is compared, so no FAIL line names the quantity: use the crashing function's name.
+    fails += [f.replace("_", " ") for f in _CRASH_FN.findall(test_output)]
     words = {w.lower() for l in fails for w in _QUANTITY_WORDS.findall(l)}
     words.discard("compensation")
     if not words or cfg is None:
