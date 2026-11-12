@@ -635,6 +635,52 @@ def _think_kw(model: str) -> dict:
     return {}
 
 
+def _store_hints(test_output: str, code: str, header: str, contract: dict[str, str],
+                 component: str, limit: int = 3) -> str:
+    """A failing check that names a field of the struct the function receives ('frequency
+    not stored') while the function never assigns that field. sx1272-20261112-113541 failed
+    it for 7 attempts: the model dropped the assignment, or wrote dev->freq_hz / dev->freq
+    (compile error, rolled back) although the header calls the field `frequency`. Name the
+    real field and the parameter of the header prototype that looks like it."""
+    protos = _header_protos_text(header)
+    defs = _func_defs(re.sub(r"//[^\n]*", "", code))
+    lines = []
+    for t, _, msg in _CHECK_FAIL.findall(test_output):
+        cands = [c for c in contract if t[5:] == c or t[5:].startswith(c + "_")]
+        if not cands:
+            continue
+        fn = f"{component}_{max(cands, key=len)}"
+        params = [p for p in (_split_param(s) for s in protos.get(fn, "").split(",")) if p]
+        dev = next((p for p in params if p[2] and not p[0].startswith("const")), None)
+        if fn not in defs or not dev:
+            continue
+        typ, ptr = re.sub(r"\bstruct\b|\*", " ", dev[0]).split()[-1], dev[1]
+        members = _struct_members(header, typ)
+        body = defs[fn] + "".join(defs.get(c, "") for c in set(re.findall(r"\b(\w+)\s*\(", defs[fn])) - {fn})
+        for f in dict.fromkeys(w for w in re.findall(r"\w+", msg) if w in members):
+            if re.search(r"(?:->|\.)\s*" + f + r"\s*(?:\[[^\]]*\]\s*)?[-+|&^]?=(?!=)", body):
+                continue
+            src = next((p[1] for p in params if p is not dev
+                        and p[1][:4].lower() == f[:4].lower()), None)
+            line = (f"- {fn}: the test reads {ptr}->{f} after the call ({msg.strip()}), but your "
+                    f"function never assigns it. The field is named exactly `{f}` in {typ} "
+                    "(no other name compiles): ")
+            line += f"add `{ptr}->{f} = {src};`." if src else f"assign `{ptr}->{f}`."
+            if line not in lines:
+                lines.append(line)
+    if not lines:
+        return ""
+    return ("STRUCT FIELDS YOUR FUNCTION MUST STORE (the tests read them back):\n"
+            + "\n".join(lines[:limit]) + "\n")
+
+
+def _header_protos_text(header: str) -> dict[str, str]:
+    """Function name -> its parameter list text, from the prototypes of a header text."""
+    txt = re.sub(r"/\*.*?\*/", "", header, flags=re.S)
+    return {m.group(1): re.sub(r"\s+", " ", m.group(2)).strip()
+            for m in re.finditer(r"^[\w \t\*]+?\b(\w+)\s*\(([^()]*)\)\s*;", txt, re.M)}
+
+
 def _struct_members(header: str, type_name: str) -> list[str]:
     """Field names of `typedef struct {...} type_name;` (or `struct type_name {...}`) in a header."""
     txt = re.sub(r"/\*.*?\*/", "", header, flags=re.S)
@@ -1386,6 +1432,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             + _byteswap_hints(out)
             + _failing_contract(out, contract, component)
             + _contract_reg_hints(out, prev_code, header, contract, component)
+            + _store_hints(out, prev_code, header, contract, component)
             + _persistent_fails(out, streaks, contract, component) +
             "Find the cause in the datasheet if needed, then resend the COMPLETE fixed driver "
             "in one ```c block."})
