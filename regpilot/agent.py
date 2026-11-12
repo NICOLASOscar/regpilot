@@ -250,7 +250,7 @@ class Harness:
         out = (rp.stdout + rp.stderr).strip()
         sanitizer = "runtime error" in out or "AddressSanitizer" in out
         ok = rp.returncode == 0 and not sanitizer
-        out = _crash_report(out, self.c)
+        out = _crash_report(out, self.c, code)
         warn = [l for l in cp.stderr.splitlines() if "warning" in l][:5]
         if warn:
             out += "\nCOMPILER WARNINGS:\n" + "\n".join(warn)
@@ -1109,7 +1109,48 @@ def _stall_hints(test_output: str, component: str = "") -> str:
     return "\n".join(f"- {h}" for h in hints)
 
 
-def _crash_report(out: str, component: str) -> str:
+def _divisor_at(line: str, col: int) -> str:
+    """The operand right of the '/' or '%' at 1-based column col: a parenthesised group,
+    or a cast/identifier/member chain."""
+    op = re.compile(r"[/%](?![/*=])").search(line, max(col - 1, 0))
+    if not op:
+        return ""
+    k = op.end()
+    while k < len(line) and line[k] == " ":
+        k += 1
+    if line[k:k + 1] == "(":
+        depth = 0
+        for e in range(k, len(line)):
+            depth += {"(": 1, ")": -1}.get(line[e], 0)
+            if depth == 0:
+                return line[k:e + 1]
+        return ""
+    m = re.match(r"[\w.\->\[\]]+", line[k:])
+    return m.group(0) if m else ""
+
+
+def _div_zero_hint(before: str, code: str, component: str) -> str:
+    """UBSan prints 'file.c:L:C: runtime error: division by zero' before the SIGFPE: quote
+    the divisor found at that column so the model sees which operand is zero."""
+    m = re.search(rf"{re.escape(component)}\.c:(\d+):(\d+): runtime error: (?:integer )?division by zero",
+                  before)
+    lines = code.splitlines()
+    if not m or not 0 < int(m.group(1)) <= len(lines):
+        return ("Find the '/' or '%' on that line whose right operand can be 0, check it against "
+                "the datasheet formula, and return early instead of dividing when it is 0.\n")
+    ln, col = int(m.group(1)), int(m.group(2))
+    div = _divisor_at(lines[ln - 1], col) or "?"
+    hint = f"Line {ln} divides by `{div}`, which evaluated to 0 with the test's values."
+    sh = re.search(r">>\s*(\d+)", div)
+    if sh and int(sh.group(1)) >= 16:
+        hint += (f" It shifts right by {sh.group(1)} bits: a calibration word or small value "
+                 "shifted that far is always 0, so this divisor is wrong; re-read the datasheet "
+                 "formula for what the divisor must be.")
+    return (hint + " Also guard every division: if the divisor is 0, return 0 or an error "
+            "code instead of dividing.\n")
+
+
+def _crash_report(out: str, component: str, code: str = "") -> str:
     """AddressSanitizer aborts with a ~2 KB dump (registers, libc frames, build ids) that
     small models cannot use, and the run ends without a RESULT line. Replace the dump with
     which test crashed, the faulting access and the first driver/test frames, then keep
@@ -1131,7 +1172,11 @@ def _crash_report(out: str, component: str) -> str:
     test = re.sub(r"^test_", "", tst[0]) if tst else "?"
     msg = (f"[CRASH] {test}: AddressSanitizer {kind}" + (f", {what}" if what else "")
            + " -- the test program aborted here; the tests after it did not run.\n")
-    if drv:
+    if drv and kind == "FPE":   # SIGFPE: an integer division or % by zero, not a bad pointer
+        msg += (f"Your driver crashed in {drv[0]}() at {component}.c:{drv[2]}: an integer division "
+                "(/ or %) by ZERO -- it is not a pointer or buffer problem.\n"
+                + _div_zero_hint(before, code, component))
+    elif drv:
         msg += (f"Your driver crashed in {drv[0]}() at {component}.c:{drv[2]}: that line accesses "
                 "memory through an invalid pointer or past the end of a buffer.\n")
     elif tst:
