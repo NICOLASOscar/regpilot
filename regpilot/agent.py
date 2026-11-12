@@ -1119,6 +1119,181 @@ def _offset_hints(test_output: str, code: str, contract: dict[str, str], compone
             + "\n".join(lines[:limit]) + "\n")
 
 
+_FAIL_RE = re.compile(r"^\s*FAIL [^\n]*", re.M)
+_HEXADDR = re.compile(r"\bregisters?\s+0x([0-9A-Fa-f]{2})\b", re.I)
+
+
+def _c_args(s: str, start: int) -> list[str] | None:
+    """Split the top-level comma-separated arguments of the call whose '(' is at s[start]."""
+    depth, cur, args = 0, "", []
+    for ch in s[start:]:
+        if ch == "(":
+            depth += 1
+            if depth == 1:
+                continue
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                args.append(cur.strip())
+                return args
+        if ch == "," and depth == 1:
+            args.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    return None
+
+
+def _c_value(expr: str, defs: dict[str, str], arrays: dict[str, int]) -> int | None:
+    """Evaluate a register/length argument: literal, #define/enum name, sizeof(array), or simple +."""
+    expr = re.sub(r"\((?:u?int\d+_t|unsigned|int|size_t)\)", "", expr).strip().strip("()").strip()
+    m = re.fullmatch(r"sizeof\s*\(?\s*(\w+)\s*\)?", expr)
+    if m:
+        return arrays.get(m.group(1))
+    if "+" in expr:
+        parts = [_c_value(x, defs, arrays) for x in expr.split("+")]
+        return None if None in parts else sum(parts)
+    for _ in range(4):
+        if expr in defs:
+            expr = defs[expr].strip().strip("()").strip()
+    try:
+        return int(re.sub(r"[uUlL]+$", "", expr), 0)
+    except ValueError:
+        return None
+
+
+def _register_reads(code: str, header: str = "") -> list[tuple[int, int]]:
+    """(start register, byte count) of every bus read in `code` whose arguments resolve.
+
+    Follows one level of wrapper (static int rd(addr, reg, buf) { return hal_i2c_read(addr, reg, buf, 1); })."""
+    src = header + "\n" + code
+    defs = dict(re.findall(r"#define\s+(\w+)\s+([^\n/]+)", src))
+    defs.update(re.findall(r"\b(\w+)\s*=\s*(0x[0-9A-Fa-f]+|\d+)\s*[,}]", src))
+    arrays = {n: int(v, 0) for n, v in re.findall(r"\b(\w+)\s*\[\s*(0x[0-9A-Fa-f]+|\d+)\s*\]", code)}
+    reads: list[tuple[int, int]] = []
+    # wrappers: function name -> (param index of reg or literal, param index of len or literal)
+    wrappers: dict[str, tuple[int | str, int | str]] = {}
+    for m in re.finditer(r"\b(\w+)\s*\(([^()]*)\)\s*\{", code):
+        name = m.group(1)
+        if name in ("if", "for", "while", "switch"):
+            continue
+        params = [re.findall(r"\w+", x)[-1] for x in m.group(2).split(",") if re.findall(r"\w+", x)]
+        depth, k = 1, m.end()
+        while k < len(code) and depth:
+            depth += {"{": 1, "}": -1}.get(code[k], 0)
+            k += 1
+        body = code[m.end():k]
+        for c in re.finditer(r"hal_(?:i2c|spi)_read\s*(?=\()", body):
+            a = _c_args(body, c.end())
+            if not a or len(a) < 3:
+                continue
+            reg, ln = a[-3], a[-1]
+            if reg in params:  # only functions that forward their own argument as the register
+                wrappers[name] = (params.index(reg), params.index(ln) if ln in params else ln)
+    for c in re.finditer(r"\b(hal_(?:i2c|spi)_read|\w+)\s*(?=\()", code):
+        name = c.group(1)
+        if name.startswith("hal_") and name.endswith("_read"):
+            a = _c_args(code, c.end())
+            if a and len(a) >= 3:
+                reg, ln = a[-3], a[-1]
+            else:
+                continue
+        elif name in wrappers:
+            a = _c_args(code, c.end())
+            if a is None:
+                continue
+            ri, li = wrappers[name]
+            if (isinstance(ri, int) and ri >= len(a)) or (isinstance(li, int) and li >= len(a)):
+                continue  # this is the wrapper definition itself or a mismatched call
+            reg = a[ri] if isinstance(ri, int) else ri
+            ln = a[li] if isinstance(li, int) else li
+        else:
+            continue
+        r, n = _c_value(reg, defs, arrays), _c_value(ln, defs, arrays)
+        if r is not None and n is not None and 0 < n <= 256:
+            reads.append((r, n))
+    return sorted(set(reads))
+
+
+def _register_coverage_hints(test_output: str, code: str, header: str = "") -> str:
+    """Tell the model which registers named by failing checks its code never reads.
+
+    Generic: any FAIL line quoting register addresses (0xNN) is checked against the bus reads the
+    code performs; a 'X..Y in ONE burst' requirement is checked against a single read."""
+    fails = _FAIL_RE.findall(test_output)
+    if not fails:
+        return ""
+    reads = _register_reads(code, header)
+    covered = lambda a: any(r <= a < r + n for r, n in reads)
+    span = ", ".join(f"0x{r:02X}..0x{r + n - 1:02X} ({n} B)" for r, n in reads) or "none found"
+    notes: list[str] = []
+    seen: set[int] = set()
+    for line in fails:
+        burst = re.search(r"0x([0-9A-Fa-f]{2})\s*\.\.\s*0x([0-9A-Fa-f]{2})[^\n]*\b(?:ONE|one|single|burst)\b", line)
+        if burst:
+            lo, hi = int(burst.group(1), 16), int(burst.group(2), 16)
+            if not any(r <= lo and hi < r + n for r, n in reads):
+                near = [f"0x{r:02X}+{n}" for r, n in reads if r <= hi and lo < r + n]
+                notes.append(f"- The check needs registers 0x{lo:02X}..0x{hi:02X} in ONE read call: "
+                             f"start at 0x{lo:02X} with length {hi - lo + 1}"
+                             + (f" (your read(s) touching that range: {', '.join(near)})." if near else
+                                " (no read of yours touches that range)."))
+            continue
+        for h in _HEXADDR.findall(line):
+            a = int(h, 16)
+            if a in seen or not reads:
+                continue
+            seen.add(a)
+            if not covered(a):
+                notes.append(f"- Register 0x{a:02X} (needed by: {line.strip()[5:90]}) is not inside any of these reads.")
+    if not notes:
+        return ""
+    return ("REGISTER COVERAGE (from your code's bus reads: " + span + "):\n"
+            + "\n".join(dict.fromkeys(notes)) + "\nAdd or extend a read so these registers are actually fetched.\n")
+
+
+_QUANTITY_WORDS = re.compile(r"\b(temperature|pressure|humidity|t_fine|frequency|rssi|snr|power|"
+                             r"current|voltage|altitude|compensat\w*|conversion)\b", re.I)
+
+
+def _formula_hints(test_output: str, component: str, cfg: Config | None) -> str:
+    """When computed physical values are wrong, quote the datasheet page with the reference formulas.
+
+    Generic: picks the page whose section title mentions formulas/compensation/conversion and whose
+    text contains the most failing quantity names; quoted verbatim with its page number."""
+    fails = [l for l in _FAIL_RE.findall(test_output) if re.search(r"\bwant\b", l)]
+    words = {w.lower() for l in fails for w in _QUANTITY_WORDS.findall(l)}
+    words.discard("compensation")
+    if not words or cfg is None:
+        return ""
+    try:
+        pages = json.loads((cfg.path("data_dir") / "pages" / f"{component}.json").read_text())
+    except (OSError, ValueError):
+        return ""
+    best, best_score = None, 0
+    for pg in pages:
+        sec = (pg.get("section") or "").lower()
+        if not re.search(r"formula|compensat|conversion|calculat", sec) or "appendix" in sec:
+            continue
+        text = pg["text"].lower()
+        score = sum(w in text for w in words) * 10 + text.count("=") // 4
+        if score > best_score:
+            best, best_score = pg, score
+    if not best:
+        return ""
+    text = best["text"].strip()
+    idx = pages.index(best)
+    if idx + 1 < len(pages):  # a listing cut by the page break continues until the next heading
+        nxt = re.split(r"\n(?=\d+(?:\.\d+)*\.?\s+[A-Z])", pages[idx + 1]["text"], maxsplit=1)[0]
+        if not re.match(r"\s*\d+(?:\.\d+)*\.?\s+[A-Z]", nxt):
+            text += "\n" + nxt.strip()
+    text = text.replace("\u2013", "-").replace("\u2212", "-").replace("\u2019", "'")
+    return ("REFERENCE FORMULAS: your computed values are wrong. Copy the datasheet code below EXACTLY "
+            "(same shifts, same casts, same operand order; use 64-bit where it does), only renaming "
+            f"variables to your struct fields. [{component} p. {best['number']} - {best['section']}]\n"
+            "```\n" + text[:4500] + "\n```\n")
+
+
 def _result_line(test_output: str) -> str:
     c = re.search(r"^\[(?:CRASH|HANG)\] .*?:[^,\n]*", test_output, re.M)
     if c:
@@ -1412,6 +1587,8 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 + ("\n".join(h for h in (_stall_hints(prev_out, component),
                                           _bounds_hints(prev_out, prev_code).rstrip(),
                                           _byteswap_hints(prev_out).rstrip(),
+                                          _register_coverage_hints(prev_out, prev_code, header).rstrip(),
+                                          _formula_hints(prev_out, component, cfg).rstrip(),
                                           _offset_hints(prev_out, prev_code, contract,
                                                         component).rstrip()) if h)
                    or "- Read each compiler error and fix that exact line.")
@@ -1479,6 +1656,8 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             feedback
             + _bounds_hints(out, prev_code)
             + _byteswap_hints(out)
+            + _register_coverage_hints(out, prev_code, header)
+            + _formula_hints(out, component, cfg)
             + _offset_hints(out, prev_code, contract, component)
             + _failing_contract(out, contract, component)
             + _contract_reg_hints(out, prev_code, header, contract, component)
