@@ -47,3 +47,12 @@ def test_clip_keeps_the_result_line_of_a_long_failure_list():
     assert len(out) <= 500 and out.startswith("[PASS] init")
     assert out.endswith("RESULT 3/14 tests passed (40/90 checks)") and _score(out) == (3, 40)
     assert _clip("short", 500) == "short" and _clip("x" * 900, 500) == "x" * 500
+
+
+def test_first_compile_error_is_fixed_in_place_second_rolls_back():
+    from regpilot.agent import _rolls_back
+    best = _score(BEST)
+    assert not _rolls_back(COMPILE, best, 1)    # model sees its broken code and the error
+    assert _rolls_back(COMPILE, best, 2)        # still broken after a fix: restore best
+    assert _rolls_back(WORSE, best, 0) and _rolls_back(HANG, best, 0)
+    assert not _rolls_back(COMPILE, None, 3) and not _rolls_back(BEST, best, 0)

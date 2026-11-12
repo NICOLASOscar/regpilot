@@ -970,6 +970,17 @@ def _score(test_output: str) -> tuple[int, int]:
     return (int(m.group(1)), int(m.group(2))) if m else (-1, -1)
 
 
+def _rolls_back(out: str, best_score: tuple[int, int] | None, compile_streak: int) -> bool:
+    """Whether an attempt scoring below the best one is discarded. A first compile error is
+    left in the history so the model fixes it in place: rolling it back hides the broken
+    lines, and sx1272-20261112-105316 then repeated the same compile errors (an invented
+    struct member, an unbalanced ternary) from the restored code for attempts 4-8. Two
+    compile errors in a row, or a finished/hung/crashed run scoring lower, roll back."""
+    if best_score is None or _score(out) >= best_score:
+        return False
+    return not out.startswith("COMPILATION FAILED") or compile_streak >= 2
+
+
 def _regression_note(attempt: int, out: str, best_attempt: int, best_out: str,
                      limit: int = 600) -> str:
     """Feedback for an attempt that scored below the best one so far. Small models often
@@ -1152,6 +1163,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     prev_sig, prev_out, stalls = "", "", 0
     prev_code = ""
     best = None   # (score, attempt, code, output) of the best tested attempt so far
+    compile_streak = 0   # consecutive attempts that did not compile
     streaks: dict[str, int] = {}   # failed check -> consecutive attempts failing
     guard_rounds = 0
     api = _header_protos(ROOT / f"specs/{component}.h")
@@ -1352,7 +1364,8 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             break
         budget = FIX_BUDGET
         score = _score(out)
-        if best and score < best[0]:
+        compile_streak = compile_streak + 1 if out.startswith("COMPILATION FAILED") else 0
+        if _rolls_back(out, best and best[0], compile_streak):
             # Regression: roll the history back to the best code and its failures.
             _, best_att, best_code, best_out = best
             say(f"   regression vs attempt {best_att} -> rolled back to its code")
@@ -1361,6 +1374,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             prev_sig, prev_code, prev_out = _code_sig(best_code), best_code, best_out
             feedback = _regression_note(res.attempts, out, best_att, best_out)
             out = best_out
+            compile_streak = 0
         else:
             if not best or score >= best[0]:
                 best = (score, res.attempts, prev_code, out)
