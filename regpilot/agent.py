@@ -423,6 +423,22 @@ def _contract_regs(doc: str, regs: dict[str, int]) -> list[str]:
     return out
 
 
+def _reg_short(name: str) -> str:
+    """'SX1272_REG_PKT_RSSI_VALUE' -> 'PKT_RSSI_VALUE'."""
+    return re.sub(r"^\w+?_REG_", "", name)
+
+
+def _names_used(defs: dict[str, str], fn: str, seen: set | None = None) -> set[str]:
+    """Upper-case identifiers (header constants) used by function `fn` or a helper it calls."""
+    seen = set() if seen is None else seen
+    seen.add(fn)
+    body = defs.get(fn, "")
+    names = set(re.findall(r"\b[A-Z][A-Z0-9_]*\b", body))
+    for callee in set(re.findall(r"\b(\w+)\s*\(", body)) & set(defs) - seen:
+        names |= _names_used(defs, callee, seen)
+    return names
+
+
 def _contract_reg_hints(test_output: str, code: str, header: str, contract: dict[str, str],
                         component: str, limit: int = 5) -> str:
     """A failing function that never touches a register its header doc names usually
@@ -431,27 +447,21 @@ def _contract_reg_hints(test_output: str, code: str, header: str, contract: dict
     regs = {n: int(v, 16) for n, v in re.findall(
         r"^#define\s+(\w+?_REG_\w+)\s+0[xX]([0-9a-fA-F]+)\b", header, re.M)}
     defs = _func_defs(re.sub(r"//[^\n]*", "", code))
-
-    def used(fn: str, seen: set) -> set:
-        seen.add(fn)
-        body = defs.get(fn, "")
-        names = set(re.findall(r"\b\w+?_REG_\w+\b", body))
-        for callee in set(re.findall(r"\b(\w+)\s*\(", body)) & set(defs) - seen:
-            names |= used(callee, seen)   # a helper the function calls counts too
-        return names
-
     lines = []
     for n in _failing_names(test_output, contract):
         fn = f"{component}_{n}"
         if fn not in defs:
             continue
         mine = set(re.findall(r"\b\w+?_REG_\w+\b", defs[fn])) & set(regs)
-        have = used(fn, set())
+        have = _names_used(defs, fn)
         lits = {int(x, 16) for x in re.findall(
             r"\b(?:rd|wr|hal_\w+)\s*\(\s*0[xX]([0-9a-fA-F]+)\b", defs[fn])}
 
-        def alike(r: str) -> list[str]:
-            return [u for u in mine if u != r and (u.startswith(r + "_") or r.startswith(u + "_"))]
+        def alike(r: str) -> list[str]:   # IRQ_FLAGS ~ IRQ_FLAGS_MASK, RSSI_VALUE ~ PKT_RSSI_VALUE
+            s = _reg_short(r)
+            return [u for u in mine if u != r and (u.startswith(r + "_") or r.startswith(u + "_")
+                                                   or _reg_short(u).endswith("_" + s)
+                                                   or s.endswith("_" + _reg_short(u)))]
 
         # reached only through a helper still counts as missing when the function itself
         # accesses a look-alike register (polls IRQ_FLAGS_MASK, then calls clear_irq)
@@ -471,6 +481,67 @@ def _contract_reg_hints(test_output: str, code: str, header: str, contract: dict
         return ""
     return ("REGISTERS NAMED IN THE HEADER CONTRACT THAT YOUR FUNCTION NEVER USES (a wrong "
             "register gives wrong values or a status bit that never appears):\n" + "\n".join(lines[:limit]) + "\n")
+
+
+_CAMEL = re.compile(r"\b[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+\b")
+
+
+def _tokens_match(said: list[str], defined: list[str]) -> int:
+    """Exact-token count if every word of `said` matches the tail of `defined` (a word may be
+    an abbreviation of the other, 'freq' ~ 'frequency'), else -1."""
+    if len(said) < 2 or len(said) > len(defined):
+        return -1
+    exact = 0
+    for a, b in zip(said, defined[-len(said):]):
+        if a == b:
+            exact += 1
+        elif min(len(a), len(b)) < 3 or not (a.startswith(b) or b.startswith(a)):
+            return -1
+    return exact
+
+
+def _fail_const_hints(test_output: str, code: str, header: str, contract: dict[str, str],
+                      component: str, limit: int = 4) -> str:
+    """A failing check that names a datasheet field ('LowFrequencyModeOn bit must be set',
+    'RegRssiValue=120') whose header #define the tested function never uses: the model
+    rereads the datasheet page and keeps its hand-written bit/threshold. Quote the header
+    line (its comment often says when the bit applies)."""
+    prefix = component.upper() + "_"
+    lines_by = {n: ln.strip() for ln, n in re.findall(r"^(#define[ \t]+(\w+)[ \t]+\S[^\n]*)$", header, re.M)
+                if n.startswith(prefix)}
+    toks = {n: n[len(prefix):].lower().split("_") for n in lines_by}
+    regs = {n: int(v, 16) for n, v in re.findall(
+        r"^#define\s+(\w+?_REG_\w+)\s+0[xX]([0-9a-fA-F]+)\b", header, re.M)}
+    defs = _func_defs(re.sub(r"//[^\n]*", "", code))
+    out, done = [], set()
+    for t, _, msg in _CHECK_FAIL.findall(test_output):
+        cands = [c for c in contract if t[5:] == c or t[5:].startswith(c + "_")]
+        if not cands:
+            continue
+        name = max(cands, key=len)
+        fn = f"{component}_{name}"
+        if fn not in defs:
+            continue
+        used = _names_used(defs, fn)
+        covered = set(_contract_regs(contract[name], regs))   # reported by _contract_reg_hints
+        for ident in _CAMEL.findall(msg):
+            said = [w.lower() for w in re.findall(r"[A-Z][a-z0-9]*", ident)]
+            scored = {n: _tokens_match(said, d) for n, d in toks.items()}
+            best = max(scored.values(), default=-1)
+            hits = [n for n, v in scored.items() if v == best >= 0]
+            if len(hits) != 1:
+                continue
+            const = hits[0]
+            if const in used or const in covered or (fn, const) in done:
+                continue
+            done.add((fn, const))
+            out.append(f"- {fn}: the check '{msg.strip()[:100]}' is about {ident} = header line\n"
+                       f"    {lines_by[const]}\n  but your function never uses {const}.")
+    if not out:
+        return ""
+    return ("HEADER CONSTANTS NAMED BY FAILING CHECKS THAT YOUR FUNCTION NEVER USES (use the constant "
+            "by name, and follow its comment: it says which bit it is and when it applies):\n"
+            + "\n".join(out[:limit]) + "\n")
 
 
 def _hal_for_bus(hal: str, bus: str) -> str:
@@ -1301,6 +1372,61 @@ _QUANTITY_WORDS = re.compile(r"\b(temperature|pressure|humidity|t_fine|frequency
                              r"current|voltage|altitude|compensat\w*|conversion)\b", re.I)
 
 
+_LAYOUT_ROW = re.compile(r"(0x[0-9A-Fa-f]{2}(?:\[\d:\d\])?(?:\s*/\s*0x[0-9A-Fa-f]{2}(?:\[\d:\d\])?)?)\s*\n"
+                         r"\s*([A-Za-z_]\w*)\s*([^\n]*)\n\s*((?:un)?signed (?:short|char)|u?int\d+_t)")
+
+
+def _layout_hints(test_output: str, code: str, component: str, cfg: Config | None) -> str:
+    """Quote the datasheet's register->field table when fields stored in it come out wrong.
+
+    qwen3:14b read the BME280 trimming words as ONE 32-byte burst from 0x88 (they are two
+    blocks, 0x88..0xA1 and 0xE1..0xE7), enlarged the buffer by one byte per attempt to dodge
+    ASan (4 attempts) and combined MSB-first. Generic: the table rows are parsed from the
+    page that lists the failing field names; contiguous addresses become burst reads."""
+    if cfg is None:
+        return ""
+    try:
+        pages = json.loads((cfg.path("data_dir") / "pages" / f"{component}.json").read_text())
+    except (OSError, ValueError):
+        return ""
+    bad = set()
+    for l in _FAIL_RE.findall(test_output):
+        bad |= set(re.findall(r"\b([A-Za-z_]\w*?\d*)\b", l))
+    src = code.splitlines()
+    for ln in re.findall(r"\.c:(\d+):\d+: runtime error: index \d+ out of bounds", test_output):
+        if 0 < int(ln) <= len(src):
+            bad |= set(re.findall(r"\b[A-Za-z_]\w*\b", src[int(ln) - 1]))
+    best, rows = None, []
+    for i, pg in enumerate(pages):
+        if "appendix" in (pg.get("section") or "").lower():
+            continue
+        text = pg["text"] + "\n" + (pages[i + 1]["text"][:400] if i + 1 < len(pages) else "")
+        r = _LAYOUT_ROW.findall(text)
+        if len(r) >= 4 and len(r) > len(rows):
+            best, rows = pg, r
+    if not best:
+        return ""
+    names = {f for _, f, _, _ in rows}
+    hit = {b for b in bad if b in names} | {f for f in names
+                                            if any(b and f.startswith(b) for b in bad if re.match(r"\w+_[A-Z]$", b))}
+    if not hit:
+        return ""
+    addrs = sorted({int(a, 16) for a0, *_ in rows for a in re.findall(r"0x([0-9A-Fa-f]{2})", a0)})
+    blocks, s = [], addrs[0]
+    for a, b in zip(addrs, addrs[1:] + [None]):
+        if b is None or b - a > 2:
+            blocks.append((s, a))
+            s = b
+    table = "\n".join(f"{a.replace(chr(10), ' ')}  {f} {bits.strip()}  ({t})" for a, f, bits, t in rows)
+    return (f"REGISTER LAYOUT of {', '.join(sorted(hit)[:6])} (wrong in your driver) - datasheet "
+            f"[{component} p. {best['number']} - {best.get('section', '')}]:\n```\n{table}\n```\n"
+            "These addresses are NOT one contiguous block: read "
+            + " and ".join(f"0x{a:02X}..0x{b:02X} ({b - a + 1} bytes)" for a, b in blocks)
+            + " as separate burst reads into separate buffers, then take the field at register R "
+              "from buf[R - start_of_its_block]. '[7:0] / [15:8]' means LSB at the lower address: "
+              "word = buf[i] | (buf[i+1] << 8); cast to the listed signed/unsigned type.\n")
+
+
 def _formula_hints(test_output: str, component: str, cfg: Config | None) -> str:
     """When computed physical values are wrong, quote the datasheet page with the reference formulas.
 
@@ -1706,6 +1832,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             + _offset_hints(out, prev_code, contract, component)
             + _failing_contract(out, contract, component)
             + _contract_reg_hints(out, prev_code, header, contract, component)
+            + _fail_const_hints(out, prev_code, header, contract, component)
             + _store_hints(out, prev_code, header, contract, component)
             + _persistent_fails(out, streaks, contract, component) +
             "Find the cause in the datasheet if needed, then resend the COMPLETE fixed driver "
