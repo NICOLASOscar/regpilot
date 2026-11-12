@@ -1036,12 +1036,15 @@ def _redeclared_var_hints(test_output: str, component: str = "") -> list[str]:
 
 
 def _paren_hints(stderr: str, code: str) -> str:
-    """`expected ')' before ';'` inside a long transcribed formula: qwen3:14b dropped one ')'
-    in the BME280 humidity expression and resent the identical line 4 attempts in a row, the
-    compiler caret alone never made it count. Name the statement and its exact imbalance."""
+    """Unbalanced parentheses inside a long transcribed formula. `expected ')' before ';'`:
+    qwen3:14b dropped one ')' in the BME280 humidity expression and resent the identical line
+    4 attempts in a row. `expected ';' before ')'`: qwen3:4b had one ')' too many in the
+    temperature formula and resent it 3 times. The compiler caret alone never made the model
+    count, so name the statement, its exact imbalance and the stray ')'."""
     src = code.splitlines()
     out = []
-    for ln in sorted({int(n) for n in re.findall(r"\.c:(\d+):\d+: error: expected [‘']\)[’'] before", stderr)}):
+    pat = r"\.c:(\d+):\d+: error: expected (?:[‘']\)[’'] before|[‘'];[’'] before [‘']\)[’'])"
+    for ln in sorted({int(n) for n in re.findall(pat, stderr)}):
         if not 0 < ln <= len(src):
             continue
         a = ln - 1   # statement start: walk back to the line after the previous ';', '{' or '}'
@@ -1049,12 +1052,23 @@ def _paren_hints(stderr: str, code: str) -> str:
             a -= 1
         stmt = re.sub(r"//[^\n]*", "", "\n".join(src[a:ln]))
         o, c = stmt.count("("), stmt.count(")")
+        split = ("Do not resend the same line: rewrite it split into several shorter "
+                 "statements with intermediate variables (e.g. int32_t a = ...; int32_t b = ...;), "
+                 "each one balanced, instead of one giant expression.")
         if o > c:
             out.append(f"Lines {a + 1}-{ln}: this statement opens {o} '(' but closes only {c} ')': "
-                       f"{o - c} closing parenthesis missing, so the compiler stops at the ';'. Do not resend "
-                       "the same line: rewrite it split into several shorter "
-                       "statements with intermediate variables (e.g. int32_t a = ...; int32_t b = ...;), "
-                       "each one balanced, instead of one giant expression.")
+                       f"{o - c} closing parenthesis missing, so the compiler stops at the ';'. " + split)
+        elif c > o:
+            depth, stray = 0, None
+            for i, ch in enumerate(src[ln - 1]):
+                depth += (ch == "(") - (ch == ")")
+                if depth < 0 and a == ln - 1:
+                    stray = i + 1
+                    break
+            where = f" (the ')' at column {stray} closes nothing)" if stray else ""
+            out.append(f"Lines {a + 1}-{ln}: this statement closes {c} ')' but opens only {o} '(': "
+                       f"{c - o} closing parenthesis too many{where}, so the compiler ends the "
+                       "statement there. " + split)
         if len(out) >= 2:
             break
     return "\n".join(out)

@@ -29,3 +29,12 @@ def test_paren_hint_counts_missing_close():
     h = _paren_hints(err, code)
     assert "Lines 2-3" in h and "opens 3 '(' but closes only 2" in h
     assert _paren_hints("drv.c:4:5: error: expected ‘;’ before ‘}’ token\n", code) == ""
+
+
+def test_paren_hint_counts_extra_close():
+    from regpilot.agent import _paren_hints
+    code = "int f(int a) {\n    int x;\n    x = ((a + 1) * 2)) >> 3;\n    return x;\n}\n"
+    err = "drv.c:3:22: error: expected ‘;’ before ‘)’ token\n"
+    h = _paren_hints(err, code)
+    assert "Lines 3-3" in h and "closes 3 ')' but opens only 2" in h
+    assert "column 22" in h
