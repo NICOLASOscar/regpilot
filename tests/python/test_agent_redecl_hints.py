@@ -20,3 +20,12 @@ def test_redeclared_local_variable():
 def test_function_conflict_keeps_signature_hint():
     h = _stall_hints(FUNC, "sx1272")
     assert "signature differs" in h and "SAME local variable" not in h
+
+
+def test_paren_hint_counts_missing_close():
+    from regpilot.agent import _paren_hints
+    code = "int f(int a) {\n    int x = ((a + 1) *\n        (a - 2);\n    return x;\n}\n"
+    err = "drv.c:3:15: error: expected ‘)’ before ‘;’ token\n"
+    h = _paren_hints(err, code)
+    assert "Lines 2-3" in h and "opens 3 '(' but closes only 2" in h
+    assert _paren_hints("drv.c:4:5: error: expected ‘;’ before ‘}’ token\n", code) == ""

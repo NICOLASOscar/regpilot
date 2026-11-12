@@ -238,7 +238,7 @@ class Harness:
             if calls:
                 msg += ("CALL MISMATCH: you call these functions with wrong arguments. "
                         "Their exact prototypes are:\n" + "\n".join(calls) + "\n")
-            hints = _stall_hints(cp.stderr, self.c)
+            hints = "\n".join(h for h in (_stall_hints(cp.stderr, self.c), _paren_hints(cp.stderr, code)) if h)
             if hints:
                 msg += "HINTS:\n" + hints + "\n"
             return False, (msg + "\n".join(errs))[:MAX_FEEDBACK_CHARS]
@@ -985,6 +985,31 @@ def _redeclared_var_hints(test_output: str, component: str = "") -> list[str]:
                 "static uint32_t compensate_H(bme280_dev_t *dev, int32_t adc_H); "
                 "bme280_read() only reads the raw data and calls them.")
     return [msg]
+
+
+def _paren_hints(stderr: str, code: str) -> str:
+    """`expected ')' before ';'` inside a long transcribed formula: qwen3:14b dropped one ')'
+    in the BME280 humidity expression and resent the identical line 4 attempts in a row, the
+    compiler caret alone never made it count. Name the statement and its exact imbalance."""
+    src = code.splitlines()
+    out = []
+    for ln in sorted({int(n) for n in re.findall(r"\.c:(\d+):\d+: error: expected [‘']\)[’'] before", stderr)}):
+        if not 0 < ln <= len(src):
+            continue
+        a = ln - 1   # statement start: walk back to the line after the previous ';', '{' or '}'
+        while a > 0 and not re.search(r"[;{}]\s*(//.*)?$", src[a - 1]):
+            a -= 1
+        stmt = re.sub(r"//[^\n]*", "", "\n".join(src[a:ln]))
+        o, c = stmt.count("("), stmt.count(")")
+        if o > c:
+            out.append(f"Lines {a + 1}-{ln}: this statement opens {o} '(' but closes only {c} ')': "
+                       f"{o - c} closing parenthesis missing, so the compiler stops at the ';'. Do not resend "
+                       "the same line: rewrite it split into several shorter "
+                       "statements with intermediate variables (e.g. int32_t a = ...; int32_t b = ...;), "
+                       "each one balanced, instead of one giant expression.")
+        if len(out) >= 2:
+            break
+    return "\n".join(out)
 
 
 def _stall_hints(test_output: str, component: str = "") -> str:
