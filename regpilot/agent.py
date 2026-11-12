@@ -1420,9 +1420,10 @@ def _layout_hints(test_output: str, code: str, component: str, cfg: Config | Non
     table = "\n".join(f"{a.replace(chr(10), ' ')}  {f} {bits.strip()}  ({t})" for a, f, bits, t in rows)
     return (f"REGISTER LAYOUT of {', '.join(sorted(hit)[:6])} (wrong in your driver) - datasheet "
             f"[{component} p. {best['number']} - {best.get('section', '')}]:\n```\n{table}\n```\n"
-            "These addresses are NOT one contiguous block: read "
+            + ("These addresses are NOT one contiguous block: read " if len(blocks) > 1 else "Read ")
             + " and ".join(f"0x{a:02X}..0x{b:02X} ({b - a + 1} bytes)" for a, b in blocks)
-            + " as separate burst reads into separate buffers, then take the field at register R "
+            + (" as separate burst reads into separate buffers" if len(blocks) > 1 else " in one burst read")
+            + ", then take the field at register R "
               "from buf[R - start_of_its_block]. '[7:0] / [15:8]' means LSB at the lower address: "
               "word = buf[i] | (buf[i+1] << 8); cast to the listed signed/unsigned type.\n")
 
@@ -1759,6 +1760,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                                           _bounds_hints(prev_out, prev_code).rstrip(),
                                           _byteswap_hints(prev_out).rstrip(),
                                           _register_coverage_hints(prev_out, prev_code, header).rstrip(),
+                                          _layout_hints(prev_out, prev_code, component, cfg).rstrip(),
                                           _formula_hints(prev_out, component, cfg).rstrip(),
                                           _offset_hints(prev_out, prev_code, contract,
                                                         component).rstrip()) if h)
@@ -1828,6 +1830,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             + _bounds_hints(out, prev_code)
             + _byteswap_hints(out)
             + _register_coverage_hints(out, prev_code, header)
+            + _layout_hints(out, prev_code, component, cfg)
             + _formula_hints(out, component, cfg)
             + _offset_hints(out, prev_code, contract, component)
             + _failing_contract(out, contract, component)
