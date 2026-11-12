@@ -625,6 +625,16 @@ def _fix_signatures(code: str, protos: dict[str, str]) -> tuple[str, list[str]]:
     return code, sorted(set(fixed))
 
 
+def _think_kw(model: str) -> dict:
+    """Hybrid Qwen3 tags (qwen3:8b, qwen3:14b) reason in a hidden <think> block by default:
+    measured on the RTX 3060, ~70% of the generated tokens went there, so drivers got cut at
+    NUM_PREDICT with empty content. Turn it off; instruct/coder tags have no thinking mode."""
+    m = model.lower()
+    if m.startswith("qwen3:") and not any(t in m for t in ("instruct", "coder")):
+        return {"think": False}
+    return {}
+
+
 def _struct_members(header: str, type_name: str) -> list[str]:
     """Field names of `typedef struct {...} type_name;` (or `struct type_name {...}`) in a header."""
     txt = re.sub(r"/\*.*?\*/", "", header, flags=re.S)
@@ -632,7 +642,16 @@ def _struct_members(header: str, type_name: str) -> list[str]:
     name = re.escape(type_name.split()[-1])
     m = (re.search(r"typedef\s+struct\s*\w*\s*\{([^{}]*)\}\s*" + name + r"\s*;", txt)
          or re.search(r"struct\s+" + name + r"\s*\{([^{}]*)\}", txt))
-    return re.findall(r"(\w+)\s*(?:\[[^\]]*\])?\s*;", m.group(1)) if m else []
+    if not m:
+        return []
+    names = []
+    for stmt in m.group(1).split(";"):   # `int16_t dig_H4, dig_H5;` declares BOTH names
+        decls = re.sub(r"\[[^\]]*\]|:\s*\d+", "", stmt).split(",")
+        for i, d in enumerate(decls):
+            w = re.findall(r"\w+", d)
+            if w and (i or len(w) > 1):
+                names.append(w[-1])
+    return names
 
 
 def _member_hints(test_output: str, component: str) -> list[str]:
@@ -1065,6 +1084,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         chunks, t_first, infra = 0, None, ""
         try:
             for ch in client.chat(model=cfg.model, messages=messages, tools=tools_now, stream=True,
+                                  **_think_kw(cfg.model),
                                   options={"temperature": 0, "seed": 42, "num_ctx": cfg.num_ctx,
                                            "num_predict": NUM_PREDICT, "repeat_penalty": 1.05,
                                            "repeat_last_n": 128}):

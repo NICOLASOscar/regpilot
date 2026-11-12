@@ -251,3 +251,17 @@ def test_undeclared_error_code_hint_uses_spec_header():
     hints = _stall_hints(err, "sx1272")
     assert "SX1272_E_TIMEOUT -> not in the header, and you may not add error codes" in hints
     assert "SX1272_E_BUS (a HAL call failed)" in hints and "SX1272_IRQ_RX_TIMEOUT" not in hints
+
+
+def test_struct_members_comma_declarators():
+    from regpilot.agent import _struct_members
+    h = "typedef struct { uint16_t a; int16_t b, c; uint8_t d[4]; int8_t e:4, f; } t_t;"
+    assert _struct_members(h, "t_t") == ["a", "b", "c", "d", "e", "f"]
+
+
+def test_think_disabled_only_for_hybrid_qwen3():
+    from regpilot.agent import _think_kw
+    assert _think_kw("qwen3:8b") == {"think": False}
+    assert _think_kw("qwen3:14b") == {"think": False}
+    assert _think_kw("qwen3:4b-instruct-2507-q4_K_M") == {}
+    assert _think_kw("llama3.2:3b") == {}
