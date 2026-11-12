@@ -928,6 +928,27 @@ def _timeout_report(partial: str, code: str, component: str) -> str:
     return msg + (("Test output before the hang:\n" + partial.strip() + "\n") if partial.strip() else "")
 
 
+def _bounds_hints(test_output: str, code: str) -> str:
+    """Spell out a sanitizer out-of-bounds report: quote the offending line and say the
+    buffer is too short. The raw UBSan line alone was ignored by an 8B model (it resent
+    the same 24-byte burst read indexed up to [32] three times)."""
+    lines = code.splitlines()
+    seen, hints = set(), []
+    for ln, idx, typ, size in re.findall(
+            r"\.c:(\d+):\d+: runtime error: index (\d+) out of bounds for type '([^'\[]+)\[(\d+)\]'",
+            test_output):
+        if ln in seen:
+            continue
+        seen.add(ln)
+        src = lines[int(ln) - 1].strip() if 0 < int(ln) <= len(lines) else ""
+        hints.append(f"- Line {ln}: `{src}` reads index {idx} of an array of only {size} "
+                     f"elements ({typ.strip()}[{size}]): valid indexes are 0..{int(size) - 1}. "
+                     "Those bytes were never read from the chip. Either enlarge the buffer AND the "
+                     "read length, or (if the datasheet puts these bytes at another register "
+                     "address) read them with a separate read from that address.")
+    return ("OUT-OF-BOUNDS ACCESS (this is what crashed):\n" + "\n".join(hints[:4]) + "\n") if hints else ""
+
+
 def _result_line(test_output: str) -> str:
     c = re.search(r"^\[(?:CRASH|HANG)\] .*?:[^,\n]*", test_output, re.M)
     if c:
@@ -1216,7 +1237,9 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             messages.append({"role": "user", "content":
                 "You resent the SAME code as your previous attempt (only comments changed), "
                 "so it fails with the SAME errors. You must change the code itself.\n"
-                + (_stall_hints(prev_out, component) or "- Read each compiler error and fix that exact line.")
+                + ("\n".join(h for h in (_stall_hints(prev_out, component),
+                                          _bounds_hints(prev_out, prev_code).rstrip()) if h)
+                   or "- Read each compiler error and fix that exact line.")
                 + "\nResend the COMPLETE fixed driver in one ```c block."})
             continue
         prev_sig, prev_code = sig, code
@@ -1263,6 +1286,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         streaks = _fail_streaks(out, streaks)
         messages.append({"role": "user", "content":
             f"Test harness output for attempt {res.attempts}:\n```\n{out}\n```\n"
+            + _bounds_hints(out, prev_code)
             + _failing_contract(out, contract, component)
             + _contract_reg_hints(out, prev_code, header, contract, component)
             + _persistent_fails(out, streaks, contract, component) +

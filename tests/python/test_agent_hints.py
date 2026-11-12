@@ -265,3 +265,13 @@ def test_think_disabled_only_for_hybrid_qwen3():
     assert _think_kw("qwen3:14b") == {"think": False}
     assert _think_kw("qwen3:4b-instruct-2507-q4_K_M") == {}
     assert _think_kw("llama3.2:3b") == {}
+
+
+def test_bounds_hint_quotes_line_and_size():
+    from regpilot.agent import _bounds_hints
+    code = "int f(void) {\n  uint8_t b[24];\n  x = b[24];\n}\n"
+    out = ("/w/bme280.c:3:7: runtime error: index 24 out of bounds for type 'uint8_t [24]'\n"
+           "/w/bme280.c:3:7: runtime error: index 24 out of bounds for type 'uint8_t [24]'\n")
+    h = _bounds_hints(out, code)
+    assert "Line 3: `x = b[24];`" in h and "0..23" in h and h.count("Line 3") == 1
+    assert _bounds_hints("RESULT 8/8", code) == ""
