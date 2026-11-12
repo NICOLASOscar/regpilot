@@ -874,6 +874,48 @@ def _implicit_func_hints(names: list[str], component: str) -> list[str]:
     return out
 
 
+def _redeclared_var_hints(test_output: str, component: str = "") -> list[str]:
+    """qwen3:14b inlined the BME280 temperature and pressure compensation in one function,
+    both with `int32_t var1` then `int64_t var1`, and resent it three times: gcc's
+    "conflicting types" was read as a prototype mismatch (the old hint even said so).
+    Name the local variable, both lines, and the fix: one static helper per formula."""
+    seen = {}
+    lines = test_output.splitlines()
+    for i, l in enumerate(lines):
+        m = re.search(r"\.c:(\d+):\d+: error: (?:conflicting types for|redefinition of|redeclaration of)"
+                      r" [‘'](\w+)[’']", l)
+        if not m or m.group(2) in seen:
+            continue
+        line, name = m.groups()
+        if name.startswith((component + "_", "hal_")) or name in ("wr", "rd"):
+            continue   # a function defined twice, not a local variable
+        nt = re.search(r"; have [‘']([^’']+)[’']", l)
+        for n in lines[i + 1:i + 8]:
+            if ": error:" in n:
+                break
+            p = re.search(rf"\.c:(\d+):\d+: note: previous (?:definition|declaration) of [‘']{name}[’']"
+                          r"(?: with type [‘']([^’']+)[’'])?", n)
+            if p:
+                if not ((nt and "(" in nt.group(1)) or (p.group(2) and "(" in p.group(2))):
+                    seen[name] = (p.group(1), p.group(2), line, nt.group(1) if nt else None)
+                break
+    if not seen:
+        return []
+    desc = "; ".join(f"'{n}' at line {p}" + (f" ({pt})" if pt else "") + f" and again at line {l}"
+                     + (f" ({nt})" if nt else "") for n, (p, pt, l, nt) in seen.items())
+    msg = (f"You declare the SAME local variable twice in one function: {desc}. C forbids this "
+           "(it is NOT a header/prototype problem). Fix: put each computation in its own static "
+           "helper function with its own local variables, and call the helpers; or declare each "
+           "variable only once and later assign it without repeating the type.")
+    if component == "bme280":
+        msg += ("\nFor the BME280 write three helpers, exactly like the datasheet: "
+                "static int32_t compensate_T(bme280_dev_t *dev, int32_t adc_T) (sets dev->t_fine), "
+                "static uint32_t compensate_P(bme280_dev_t *dev, int32_t adc_P) (int64_t var1/var2), "
+                "static uint32_t compensate_H(bme280_dev_t *dev, int32_t adc_H); "
+                "bme280_read() only reads the raw data and calls them.")
+    return [msg]
+
+
 def _stall_hints(test_output: str, component: str = "") -> str:
     """Targeted reminders built from the compiler errors the model keeps ignoring."""
     hints = _member_hints(test_output, component)
@@ -895,7 +937,10 @@ def _stall_hints(test_output: str, component: str = "") -> str:
                      "this is illegal in C. The harness already provides these helpers: call "
                      "wr(...)/rd(...) for every single-byte register access instead:\n"
                      + _byte_helpers(component))
-    if "conflicting types" in test_output:
+    hints += _redeclared_var_hints(test_output, component)
+    conflicts = set(re.findall(r"conflicting types for [‘'](\w+)[’']", test_output))
+    redecl = set(re.findall(r"previous definition of [‘'](\w+)[’'] with type", test_output))
+    if conflicts - redecl:
         hints.append("A function signature differs from the header: copy the prototypes exactly.")
     implicit = sorted(set(re.findall(r"implicit declaration of function [‘'](\w+)[’']", test_output)))
     if implicit:
