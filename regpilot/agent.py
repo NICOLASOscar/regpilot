@@ -407,6 +407,54 @@ def _persistent_fails(test_output: str, streaks: dict[str, int], contract: dict[
             + "\n".join(line for _, line in lines[:limit]) + "\n")
 
 
+_TEST_STATUS = re.compile(r"^\[(PASS|FAIL)\] (\w+)", re.M)
+
+
+def _tested_fn(test: str, contract: dict[str, str], component: str) -> str | None:
+    """'read_rssi_snr' -> 'sx1272_read_rssi' (longest contract name the test starts with)."""
+    cands = [c for c in contract if test == c or test.startswith(c + "_")]
+    return f"{component}_{max(cands, key=len)}" if cands else None
+
+
+def _record_passes(test_output: str, code: str, attempt: int, contract: dict[str, str],
+                   component: str, passed: dict[str, tuple[int, str, str]]) -> None:
+    """Remember, per passing test, the attempt and the definition of the function it tests."""
+    if not re.search(r"^RESULT ", test_output, re.M):
+        return
+    defs = _func_defs(code)
+    for status, t in _TEST_STATUS.findall(test_output):
+        fn = _tested_fn(t, contract, component)
+        if status == "PASS" and fn in defs:
+            passed[t] = (attempt, fn, defs[fn])
+
+
+def _lost_pass_hints(test_output: str, code: str, passed: dict[str, tuple[int, str, str]],
+                     limit: int = 2, max_lines: int = 40) -> str:
+    """A test that passed earlier fails now and its function was rewritten since. Small
+    models fix one failure and silently rewrite another, already working function at the
+    same score (sx1272-20261112-141205: read_rssi passed at attempt 5, attempt 7 fixed
+    tx_power but read the wrong register in read_rssi again; equal scores, so no rollback,
+    and attempts 7-8 failed only that check). Show the model its own passing version."""
+    defs = _func_defs(code)
+    out, done = [], set()
+    for status, t in _TEST_STATUS.findall(test_output):
+        if status != "FAIL" or t not in passed:
+            continue
+        att, fn, old = passed[t]
+        if fn in done or fn not in defs or _code_sig(defs[fn]) == _code_sig(old):
+            continue
+        if old.count("\n") >= max_lines:
+            continue
+        done.add(fn)
+        out.append(f"- test {t} PASSED in your attempt {att}; since then you changed {fn}, and "
+                   f"now it fails. Your attempt-{att} version of {fn}, which passed:\n"
+                   f"```c\n{old.strip()}\n```")
+    if not out:
+        return ""
+    return ("YOU BROKE A FUNCTION THAT WORKED: put back the version that passed, unchanged, "
+            "in your complete driver:\n" + "\n".join(out[:limit]) + "\n")
+
+
 def _contract_regs(doc: str, regs: dict[str, int]) -> list[str]:
     """Header register constants named by a contract line: 'RegIrqFlags' -> *_REG_IRQ_FLAGS
     by name, else by the address written right after it ('RegFoo (0x25)', 'RegFoo=0x00')."""
@@ -1630,6 +1678,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     best = None   # (score, attempt, code, output) of the best tested attempt so far
     compile_streak = 0   # consecutive attempts that did not compile
     streaks: dict[str, int] = {}   # failed check -> consecutive attempts failing
+    passed: dict[str, tuple[int, str, str]] = {}   # test -> (attempt, fn, its passing code)
     guard_rounds = 0
     api = _header_protos(ROOT / f"specs/{component}.h")
 
@@ -1827,6 +1876,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                    "kept). Copy the header prototypes exactly.\n" + rest, MAX_FEEDBACK_CHARS)
         prev_out = out
         res.tests = _result_line(out)
+        _record_passes(out, prev_code, res.attempts, contract, component, passed)
         log(turn=res.turns, kind="test", attempt=res.attempts, ok=ok, output=out)
         say(f"   attempt {res.attempts}: {res.tests}")
         if ok:
@@ -1852,6 +1902,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         streaks = _fail_streaks(out, streaks)
         messages.append({"role": "user", "content":
             feedback
+            + _lost_pass_hints(out, prev_code, passed)
             + _bounds_hints(out, prev_code)
             + _byteswap_hints(out)
             + _register_coverage_hints(out, prev_code, header)
