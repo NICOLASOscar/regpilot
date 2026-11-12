@@ -355,6 +355,63 @@ montre \code{Frf} correct dès la tentative~3~; après le correctif~4, l'exécut
 exécutions n'est pas estimée, et les exécutions~5 et~6, qui suivent, régressent (échec de compilation, puis blocage) sans
 qu'un correctif ait été testé sur elles (plafond de correctifs atteint). Nous ne concluons donc pas à une amélioration établie.
 
+\subsection{SX1272 et BME280 sur le M2 8~Go (nuit du 2026-11-11 au 2026-11-12)}
+La boucle a lancé 8~exécutions SX1272 puis 4~exécutions BME280 (Qwen3~4B Instruct-2507 Q4\_K\_M, 8~tentatives maximum,
+M2 8~Go). \textbf{Une seule exécution a réussi : SX1272, 14/14 tests (90/90 vérifications), à la tentative~7
+(1/8 sur le SX1272, 0/4 sur le BME280).} Sept correctifs du harnais ont été commités entre les exécutions
+(\code{regpilot/agent.py} et ses tests), donc, là encore, chaque état du harnais n'a été mesuré qu'une fois. C'est
+la première réussite d'un run agent complet dans cette étude et aussi la première série BME280 sur le M2.
+
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}rlrrrrl@{}}
+\toprule
+Exéc. & Tâche & Tent. & Durée (s) & Tokens générés & tok/s & Dernier résultat \\
+\midrule
+1  & SX1272 & 8 & 2742 & \num{25710} & 9,5  & 10/14 tests (84/90 vérif.) \\
+2  & SX1272 & 8 & 2906 & \num{29426} & 10,2 & échec (sortie tronquée)$^{a}$ \\
+3  & SX1272 & 8 & 2468 & \num{22279} & 9,1  & compilation (champ inexistant) \\
+4  & SX1272 & 8 & 2627 & \num{23117} & 8,9  & 10/14 tests (85/90) \\
+5  & SX1272 & 8 & 3128 & \num{25335} & 8,2  & 12/14 tests (88/90) \\
+6  & SX1272 & 8 & 3155 & \num{26459} & 8,4  & 11/14 tests (87/90) \\
+7  & SX1272 & 8 & 3146 & \num{26332} & 8,4  & 13/14 tests (89/90) \\
+8  & SX1272 & 7 & 2295 & \num{20500} & 9,0  & \textbf{14/14 tests (90/90) : succès} \\
+\midrule
+9  & BME280 & 8 & 2713 & \num{25196} & 9,3  & 4/8 tests (21/43 vérif.) \\
+10 & BME280 & 8 & 2945 & \num{25900} & 8,8  & compilation (membre inexistant) \\
+11 & BME280 & 8 & 2854 & \num{23006} & 8,1  & crash ASan (\code{init\_ok\_and\_chip\_id}) \\
+12 & BME280 & 8 & 3576 & \num{31574} & 8,9  & compilation (entier/pointeur) \\
+\bottomrule
+\end{tabular}
+\caption{Exécutions sur le M2 8~Go, nuit du 11 au 12 novembre, dans l'ordre chronologique. Le débit est
+\code{tokens\_gen / llm\_seconds} de \code{result.json}. Le dernier résultat est celui de la dernière tentative.
+$^{a}$~Le champ \code{tests} de \code{result.json} ne contient que \code{[PASS] init\_ok\_and\_chip\_id} : la sortie de la
+tentative~8 a été tronquée avant la ligne \code{RESULT} (défaut corrigé ensuite, voir ci-dessous).}
+\end{table}
+
+Sur SX1272, le débit vaut \SI{8.9}{tok/s} en moyenne pondérée (\num{199158} tokens en \SI{22287}{s} d'inférence), de
+\SIrange{8.2}{10.2}{tok/s} selon l'exécution~; sur BME280, \SI{8.8}{tok/s} (\num{105676} tokens en \SI{12034}{s}). C'est
+moins que les \SI{11.2}{tok/s} de la nuit précédente et que les \SI{12.7}{tok/s} de la première nuit~; nous n'avons pas
+mesuré la cause. Les exécutions durent de \SI{2295}{s} à \SI{3576}{s} (médiane \SI{2824}{s} sur SX1272,
+\SI{2899}{s} sur BME280), soit \SIrange{38}{60}{min}, et l'inférence en représente plus de 99\,\%. La réussite (exécution~8) a
+consommé \num{120956} tokens de prompt, 23~tours, 7~appels \code{search\_datasheet} et 9~\code{read\_page}.
+
+Les correctifs commités entre les exécutions, d'après les analyses de la boucle (chacun cible une cause relevée dans la trace de l'exécution précédente) :
+(\#2)~retour à la meilleure tentative testée quand une réécriture régresse (une exécution était à 13/14 puis est retombée à 3/14), et
+conservation de la ligne \code{RESULT} lors de la troncature du retour~; (\#3)~une première erreur de compilation reste dans
+l'historique, le retour arrière n'a lieu qu'après deux échecs de compilation de suite~; (\#4)~indice nommant le champ de
+structure jamais assigné (\og frequency not stored\fg)~; (\#5)~indice quand l'écart entre valeur obtenue et attendue égale
+une constante ajoutée par le modèle (\code{rssi}\,=\,59 au lieu de $-40$)~; (\#6)~indice citant la ligne de l'en-tête dont la
+constante n'est pas utilisée (\code{LOW\_FREQ\_MODE\_ON}) et registre voisin confondu (\code{PKT\_RSSI\_VALUE})~;
+(\#7)~avertissement citant la version qui passait d'une fonction que le modèle vient de casser~;
+(\#8)~indice sur les mots de 16~bits lus avec l'assistant de lecture d'un octet (BME280).
+
+Les scores finaux des exécutions SX1272 2 à 8 sont cohérents avec un effet de ces correctifs : le dernier résultat passe de
+10/14 (exécutions~1 et~4) à 12/14, 11/14, 13/14, puis 14/14, et la réussite a lieu avec les correctifs \#2 à \#7
+en place. Ce n'est pas une preuve : il y a une exécution par état du harnais, la variance entre exécutions n'est pas
+estimée, et le correctif~\#8 (BME280) n'a été suivi que de 3~exécutions BME280 sans amélioration (compilation, crash
+ASan, compilation), alors que le meilleur résultat BME280 (4/8 tests) précède ce correctif. Aucune exécution BME280 n'a
+passé plus de 4/8 tests sur le M2.
+
 \subsection{SX1272 avec Qwen3~8B sur le M2 8~Go : échec d'infrastructure}
 Entre 10\,h\,44 et 11\,h\,26 le 2026-11-10, la boucle a lancé 11~exécutions avec \code{qwen3:8b} sur le M2. Toutes
 (0/11) ont été interrompues par le garde-fou de vitesse (\og LLM SERVER TOO SLOW\fg) après \SIrange{181}{192}{s} et
