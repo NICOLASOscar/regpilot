@@ -987,6 +987,34 @@ def _regression_note(attempt: int, out: str, best_attempt: int, best_out: str,
             f"```\n{best_out}\n```\n")
 
 
+def _swap16(v: int) -> int:
+    u = v & 0xFFFF
+    return ((u & 0xFF) << 8) | (u >> 8)
+
+
+def _byteswap_hints(test_output: str) -> str:
+    """Detect multi-byte values assembled in the wrong byte order: every got/want pair of a
+    failing check where got, read as 16 bits, is exactly want with its two bytes swapped.
+    An 8B model kept building LSB-first calibration words MSB-first and never noticed."""
+    hits = []
+    for line in test_output.splitlines():
+        if "FAIL" not in line:
+            continue
+        for got, want in re.findall(r"got ((?:-?\d+[ ,]*)+?)[ ,]*want ((?:-?\d+[ ,]*)+)", line):
+            g = [int(x) for x in re.findall(r"-?\d+", got)]
+            w = [int(x) for x in re.findall(r"-?\d+", want)]
+            for a, b in zip(g, w):
+                if a != b and -32768 <= a <= 65535 and -32768 <= b <= 65535 \
+                        and (a & 0xFFFF) != (b & 0xFFFF) and _swap16(a) == (b & 0xFFFF):
+                    hits.append(f"got {a} (0x{a & 0xFFFF:04X}) want {b} (0x{b & 0xFFFF:04X})")
+    if not hits:
+        return ""
+    return ("BYTE ORDER: these values are exactly the expected ones with their two bytes swapped: "
+            + "; ".join(list(dict.fromkeys(hits))[:4])
+            + ". You combined the two bytes in the wrong order. Check the datasheet: if the LSB is "
+              "at the lower register address, the word is buf[i] | (buf[i+1] << 8).\n")
+
+
 def _result_line(test_output: str) -> str:
     c = re.search(r"^\[(?:CRASH|HANG)\] .*?:[^,\n]*", test_output, re.M)
     if c:
@@ -1277,7 +1305,8 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 "You resent the SAME code as your previous attempt (only comments changed), "
                 "so it fails with the SAME errors. You must change the code itself.\n"
                 + ("\n".join(h for h in (_stall_hints(prev_out, component),
-                                          _bounds_hints(prev_out, prev_code).rstrip()) if h)
+                                          _bounds_hints(prev_out, prev_code).rstrip(),
+                                          _byteswap_hints(prev_out).rstrip()) if h)
                    or "- Read each compiler error and fix that exact line.")
                 + "\nResend the COMPLETE fixed driver in one ```c block."})
             continue
@@ -1340,6 +1369,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         messages.append({"role": "user", "content":
             feedback
             + _bounds_hints(out, prev_code)
+            + _byteswap_hints(out)
             + _failing_contract(out, contract, component)
             + _contract_reg_hints(out, prev_code, header, contract, component)
             + _persistent_fails(out, streaks, contract, component) +

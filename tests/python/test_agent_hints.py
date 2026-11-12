@@ -275,3 +275,13 @@ def test_bounds_hint_quotes_line_and_size():
     h = _bounds_hints(out, code)
     assert "Line 3: `x = b[24];`" in h and "0..23" in h and h.count("Line 3") == 1
     assert _bounds_hints("RESULT 8/8", code) == ""
+
+
+def test_byteswap_hint_detects_swapped_words_only():
+    from regpilot.agent import _byteswap_hints
+    out = ("  FAIL test_calibration_words:81: dig_T: got 17775 28520 6396, want 28485 26735 -1000\n"
+           "  FAIL test_calibration_words:83: dig_P1..P9 mismatch (P2 got 30166 want -10635, P8 got 2777 want -10230)\n")
+    h = _byteswap_hints(out)
+    assert "got 17775 (0x456F) want 28485 (0x6F45)" in h and "got 6396" in h and "got 30166" in h
+    assert "got 2777" not in h
+    assert _byteswap_hints("  FAIL x:1: dig_H1: got 0 want 75\n  FAIL y:2: temperature 1555, want 2039\n") == ""
