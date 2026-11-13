@@ -1873,7 +1873,73 @@ def _layout_hints(test_output: str, code: str, component: str, cfg: Config | Non
             + (" as separate burst reads into separate buffers" if len(blocks) > 1 else " in one burst read")
             + ", then take the field at register R "
               "from buf[R - start_of_its_block]. '[7:0] / [15:8]' means LSB at the lower address: "
-              "word = buf[i] | (buf[i+1] << 8); cast to the listed signed/unsigned type.\n")
+              "word = buf[i] | (buf[i+1] << 8); cast to the listed signed/unsigned type.\n"
+            + _index_map_hints(code, rows, component))
+
+
+_BUS_FILL = re.compile(r"\b(?:rd|hal_\w+_read)\s*\(\s*[^,()]+,\s*(\w+)\s*,\s*"
+                       r"(&\s*)?(\w+)(?:\s*\[\s*(\d+)\s*\])?\s*(?:,\s*(\d+)\s*)?\)")
+_FIELD_SET = re.compile(r"(?:->|\.)\s*(\w+)\s*=(?!=)([^;]*);")
+
+
+def _index_map_hints(code: str, rows: list, component: str) -> str:
+    """The layout table plus 'buf[R - start]' was not enough: qwen3:4b kept taking fields
+    from the wrong bytes (pc1050ti bme280-20261113-103323 attempts 4-7: dig_H1 = buf1[24],
+    which is register 0xA0, after reading 0x88..0xA1; attempts 1 and 8 indexed buf[26] of
+    a 26-byte read for a field at 0xE1). For each table field the driver assembles from a
+    buffer its own bus reads filled, say which register every byte it uses really holds."""
+    hdr = ROOT / f"specs/{component}.h"
+    text = (hdr.read_text() if component and hdr.exists() else "") + "\n" + code
+    consts = {k: int(v, 0) for k, v in re.findall(
+        r"^\s*#\s*define\s+(\w+)\s+\(?\s*(0x[0-9A-Fa-f]+|\d+)\s*\)?", text, re.M)}
+    want = {f: {int(a, 16) for a in re.findall(r"0x([0-9A-Fa-f]{2})", a0)} for a0, f, _, _ in rows}
+    notes = []
+    for body in _func_defs(code).values():
+        regs: dict[str, dict[int, int]] = {}
+        sizes: dict[str, int] = {}
+        clash = set()
+        for m in _BUS_FILL.finditer(body):
+            reg, amp, var, off, n = m.groups()
+            base = int(reg, 0) if re.fullmatch(r"0x[0-9A-Fa-f]+|\d+", reg) else consts.get(reg)
+            if base is None:
+                continue
+            off, n = int(off or 0), int(n or 1)
+            slot = regs.setdefault(var, {})
+            for k in range(n):
+                if off + k in slot and slot[off + k] != base + k:
+                    clash.add(var)
+                slot[off + k] = base + k
+            sizes[var] = max(sizes.get(var, 0), off + n)
+        for var in clash:
+            regs.pop(var)
+        for m in _FIELD_SET.finditer(body):
+            field, rhs = m.groups()
+            if field not in want:
+                continue
+            used = [(v, int(i or 0)) for v, i in re.findall(r"\b(\w+)\b(?:\s*\[\s*(\d+)\s*\])?", rhs)
+                    if v in regs]
+            if not used:
+                continue
+            got = {regs[v].get(i) for v, i in used}
+            if got == want[field]:
+                continue
+            parts = []
+            for v, i in dict.fromkeys(used):
+                r = regs[v].get(i)
+                ref = f"{v}[{i}]" if sizes[v] > 1 or i else v
+                parts.append(f"{ref} = register 0x{r:02X}" if r is not None else
+                             f"{ref} = nothing (never read into)")
+            spans = ", ".join(f"{v} = 0x{lo:02X}" + (f"..0x{hi:02X}" if hi > lo else "")
+                              for v in dict.fromkeys(v for v, _ in used)
+                              for lo, hi in [(min(regs[v].values()), max(regs[v].values()))])
+            notes.append(f"- {field} = {' '.join(rhs.split())[:90]}; uses {'; '.join(parts)} "
+                         f"(your reads: {spans}). The table puts {field} at "
+                         + " / ".join(f"0x{a:02X}" for a in sorted(want[field])) + ".")
+    if not notes:
+        return ""
+    return ("YOUR BYTE -> REGISTER MAP (from your own read calls; buf[k] holds register start + k):\n"
+            + "\n".join(dict.fromkeys(notes[:12]))
+            + "\nFix each listed field so it uses exactly the bytes of the table's registers.\n")
 
 
 def _formula_hints(test_output: str, component: str, cfg: Config | None) -> str:
