@@ -220,6 +220,16 @@ class Harness:
                              + "\nCheck this grouping against the datasheet formula and keep every "
                              "statement balanced from now on.\n")
         if cp.returncode != 0:
+            code, widened = _widen_byte_calls(cp.stderr, code, self.c)
+            if widened:
+                src.write_text(code)
+                (self.run_dir / f"{self.c}.attempt{attempt}.c").write_text(code)
+                cp = subprocess.run(cmd, capture_output=True, text=True)
+                inc_note += ("NOTE: rd()/wr() move exactly ONE byte and take no length; the harness "
+                             "rewrote these multi-byte calls to the HAL block function:\n  "
+                             + "\n  ".join(dict.fromkeys(widened))
+                             + "\nCall the hal_* function directly for several bytes from now on.\n")
+        if cp.returncode != 0:
             lines = cp.stderr.splitlines()
             missing = sorted(set(re.findall(r"undefined reference to [`'‘]([A-Za-z_]\w*)", cp.stderr)))
             # error lines + their source context; skip warning context (noise)
@@ -1214,6 +1224,39 @@ def _drop_stray_parens(stderr: str, code: str) -> tuple[str, list[str]]:
                 fixed.append(f"  line {ln}: {src[ln - 1].strip()}")
                 break
     return "".join(src), fixed
+
+
+def _widen_byte_calls(stderr: str, code: str, component: str) -> tuple[str, list[str]]:
+    """Rewrite rd()/wr() calls that pass one extra (length) argument into the HAL block
+    call they mean. The arity hint of _arg_count_hints did not stick: qwen3:4b wrote
+    rd(i2c_addr, 0x88, buf1, 26) in its last attempt (bme280-20261113-081630-100_95_238_81
+    attempt 8) after attempt 7 compiled with hal_i2c_read(i2c_addr, 0x88, buf1, 26), and the
+    run ended on a compile error. The harness helpers are thin wrappers of the HAL call with
+    the same leading arguments, so `rd(a, r, buf, n)` -> `hal_<bus>_read(a, r, buf, n)` is
+    exact. Only the harness's own helpers (not a model-defined rd/wr) are rewritten, and
+    only calls with exactly one argument too many. Returns (code, rewritten call texts)."""
+    bus = BUS.get(component, "I2C").lower()
+    targets = {}
+    for line in _byte_helpers(component).splitlines():
+        m = re.search(r"\b(wr|rd)\s*\(([^)]*)\)", line)
+        if m and line in code and re.search(
+                rf"too many arguments to function [‘']{m.group(1)}[’']", stderr):
+            block = "read" if m.group(1) == "rd" else "write"
+            targets[m.group(1)] = (f"hal_{bus}_{block}", m.group(2).count(",") + 1)
+    if not targets:
+        return code, []
+    out, fixed, pos = [], [], 0
+    for m in re.finditer(r"(?<![\w.>])(wr|rd)\s*\(", code):
+        if m.group(1) not in targets or m.start() < pos:
+            continue
+        hal, n = targets[m.group(1)]
+        args = _c_args(code, m.end() - 1)
+        if args is None or len(args) != n + 1:
+            continue
+        out.append(code[pos:m.start()] + hal + "(")
+        pos = m.end()
+        fixed.append(f"{m.group(1)}({', '.join(args)}) -> {hal}({', '.join(args)})")
+    return "".join(out) + code[pos:], fixed
 
 
 def _stall_hints(test_output: str, component: str = "") -> str:
