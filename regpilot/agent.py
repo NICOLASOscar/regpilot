@@ -1982,10 +1982,11 @@ def _prompt_chars(messages: list[dict]) -> int:
 
 def _fit_context(messages: list[dict], max_chars: int, compact, level: int) -> int:
     """Trim the history until it fits max_chars, least useful content first: harness
-    feedback older than the latest driver, then the task message compacted one level at
-    a time (compact(level) -> text, current level `level`, max 2), then datasheet
-    excerpts oldest first. The task message itself, the latest driver and everything
-    after it are never removed. Returns the task compaction level now in use."""
+    feedback and model replies older than the latest driver, then the task message
+    compacted one level at a time (compact(level) -> text, current level `level`, max 2),
+    then datasheet excerpts oldest first, and as a last resort the prose around the latest
+    driver's code and the middle of its feedback. The task message itself and the latest
+    code are never removed. Returns the task compaction level now in use."""
     fits = lambda: _prompt_chars(messages) <= max_chars
     code_idx = [i for i, m in enumerate(messages)
                 if m["role"] == "assistant" and CODE_BLOCK.search(m.get("content") or "")]
@@ -1994,6 +1995,8 @@ def _fit_context(messages: list[dict], max_chars: int, compact, level: int) -> i
             return level
         if m["role"] == "user" and not m["content"].startswith("[elided"):
             m["content"] = "[elided: older harness feedback]"
+        elif m["role"] == "assistant" and len(m["content"]) > 200:   # e.g. an unfenced driver
+            m["content"] = "[elided: older answer]"
     while level < 2 and not fits():
         level += 1
         messages[1]["content"] = compact(level)
@@ -2002,7 +2005,39 @@ def _fit_context(messages: list[dict], max_chars: int, compact, level: int) -> i
             break
         if m["role"] == "tool" and not m["content"].startswith("[elided"):
             m["content"] = "[elided: older datasheet excerpt, re-query if needed]"
+    if fits() or not code_idx:
+        return level
+    # Last resort: the latest driver and its feedback alone overflow the budget
+    # (bme280-20261113-091843: rolled-back code + a regression note quoting the best run's
+    # output and hints reached 23k chars; the server then refused the request or cut the
+    # model's tool call to invalid JSON). Keep only the driver's code block, then cut the
+    # middle of its feedback, keeping its start (test output) and closing request.
+    drv = messages[code_idx[-1]]
+    m = _main_block(drv["content"])
+    if m and len(drv["content"]) > len(m.group(0)):
+        drv["content"] = m.group(0)
+    fb = max((x for x in messages[code_idx[-1] + 1:] if x["role"] == "user"),
+             key=lambda x: len(x["content"]), default=None)
+    over = _prompt_chars(messages) - max_chars
+    if fb and over > 0:
+        fb["content"] = _cut_middle(fb["content"], len(fb["content"]) - over)
     return level
+
+
+FIT_CUT = "\n[... harness feedback cut here to fit the context window ...]\n"
+
+
+def _cut_middle(text: str, limit: int) -> str:
+    """text shortened to about `limit` chars: its start up to a line end, a cut marker, and
+    its last line (the request that closes every feedback message)."""
+    if len(text) <= limit:
+        return text
+    head, _, tail = text.rstrip().rpartition("\n")
+    keep = max(200, limit - len(tail) - len(FIT_CUT) - 4)
+    head = head[:keep].rsplit("\n", 1)[0]
+    if head.count("```") % 2:   # do not leave the closing request inside a code fence
+        head += "\n```"
+    return head + FIT_CUT + tail
 
 
 def run_agent(component: str, cfg: Config, run_name: str | None = None,
