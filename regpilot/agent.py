@@ -1882,37 +1882,49 @@ _BUS_FILL = re.compile(r"\b(?:rd|hal_\w+_read)\s*\(\s*[^,()]+,\s*(\w+)\s*,\s*"
 _FIELD_SET = re.compile(r"(?:->|\.)\s*(\w+)\s*=(?!=)([^;]*);")
 
 
+def _reg_consts(code: str, component: str) -> dict[str, int]:
+    """#define NAME value from the component header and the driver (register addresses)."""
+    hdr = ROOT / f"specs/{component}.h"
+    text = (hdr.read_text() if component and hdr.exists() else "") + "\n" + code
+    return {k: int(v, 0) for k, v in re.findall(
+        r"^\s*#\s*define\s+(\w+)\s+\(?\s*(0x[0-9A-Fa-f]+|\d+)\s*\)?", text, re.M)}
+
+
+def _buffer_regs(body: str, consts: dict[str, int]) -> tuple[dict[str, dict[int, int]], dict[str, int]]:
+    """For each buffer the bus reads in a function body fill: index -> register it holds, and
+    the buffer's filled size. Buffers filled from two different registers at one index are left out."""
+    regs: dict[str, dict[int, int]] = {}
+    sizes: dict[str, int] = {}
+    clash = set()
+    for m in _BUS_FILL.finditer(body):
+        reg, amp, var, off, n = m.groups()
+        base = int(reg, 0) if re.fullmatch(r"0x[0-9A-Fa-f]+|\d+", reg) else consts.get(reg)
+        if base is None:
+            continue
+        off, n = int(off or 0), int(n or 1)
+        slot = regs.setdefault(var, {})
+        for k in range(n):
+            if off + k in slot and slot[off + k] != base + k:
+                clash.add(var)
+            slot[off + k] = base + k
+        sizes[var] = max(sizes.get(var, 0), off + n)
+    for var in clash:
+        regs.pop(var)
+    return regs, sizes
+
+
 def _index_map_hints(code: str, rows: list, component: str) -> str:
     """The layout table plus 'buf[R - start]' was not enough: qwen3:4b kept taking fields
     from the wrong bytes (pc1050ti bme280-20261113-103323 attempts 4-7: dig_H1 = buf1[24],
     which is register 0xA0, after reading 0x88..0xA1; attempts 1 and 8 indexed buf[26] of
     a 26-byte read for a field at 0xE1). For each table field the driver assembles from a
     buffer its own bus reads filled, say which register every byte it uses really holds."""
-    hdr = ROOT / f"specs/{component}.h"
-    text = (hdr.read_text() if component and hdr.exists() else "") + "\n" + code
-    consts = {k: int(v, 0) for k, v in re.findall(
-        r"^\s*#\s*define\s+(\w+)\s+\(?\s*(0x[0-9A-Fa-f]+|\d+)\s*\)?", text, re.M)}
+    consts = _reg_consts(code, component)
     want = {f: {int(a, 16) for a in re.findall(r"0x([0-9A-Fa-f]{2})", a0)} for a0, f, _, _ in rows}
     layout = {f: (a0, bits, t) for a0, f, bits, t in rows}
     notes = []
     for body in _func_defs(code).values():
-        regs: dict[str, dict[int, int]] = {}
-        sizes: dict[str, int] = {}
-        clash = set()
-        for m in _BUS_FILL.finditer(body):
-            reg, amp, var, off, n = m.groups()
-            base = int(reg, 0) if re.fullmatch(r"0x[0-9A-Fa-f]+|\d+", reg) else consts.get(reg)
-            if base is None:
-                continue
-            off, n = int(off or 0), int(n or 1)
-            slot = regs.setdefault(var, {})
-            for k in range(n):
-                if off + k in slot and slot[off + k] != base + k:
-                    clash.add(var)
-                slot[off + k] = base + k
-            sizes[var] = max(sizes.get(var, 0), off + n)
-        for var in clash:
-            regs.pop(var)
+        regs, sizes = _buffer_regs(body, consts)
         for m in _FIELD_SET.finditer(body):
             field, rhs = m.groups()
             if field not in want:
@@ -1944,6 +1956,100 @@ def _index_map_hints(code: str, rows: list, component: str) -> str:
     return ("YOUR BYTE -> REGISTER MAP (from your own read calls; buf[k] holds register start + k):\n"
             + "\n".join(dict.fromkeys(notes[:12]))
             + "\nFix each listed field so it uses exactly the bytes of the table's registers.\n")
+
+
+_RAW_ROW = re.compile(r"(0x[0-9A-Fa-f]{2})(?:[ \t]*\(bits?([\d, ]+)\))?[ \t]*\n\s*\w+\[\d+:\d+\][ \t]*\n\s*"
+                      r"(?:Contains the )?([^\n]*?\b\w+\[(\d+):(\d+)\] of the raw)\s+(\w+)")
+_ASSIGN = re.compile(r"(?<![\w>.\]])(\w+)\s*[|+]?=(?!=)\s*([^;{}]*);")
+
+
+def _raw_rows(component: str, cfg: Config | None) -> dict[int, tuple[str, str, int, int]]:
+    """Datasheet output-data register descriptions: register -> (description, quantity,
+    raw value bit the register's lowest used bit lands on, that lowest register bit),
+    e.g. 0xF9 (bit 7, 6, 5, 4) 'XLSB part up[3:0] of the raw pressure' -> (.., 'pressure', 0, 4)."""
+    if cfg is None:
+        return {}
+    try:
+        pages = json.loads((cfg.path("data_dir") / "pages" / f"{component}.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    rows: dict[int, tuple[str, str, int, int]] = {}
+    for pg in pages:
+        if "appendix" in (pg.get("section") or "").lower():
+            continue
+        for addr, bits, desc, _hi, lo, qty in _RAW_ROW.findall(pg["text"]):
+            reg_lo = min(int(b) for b in re.findall(r"\d", bits)) if bits else 0
+            rows.setdefault(int(addr, 16), (f"{desc.strip()} {qty.lower()}", qty.lower(), int(lo), reg_lo))
+    return rows if len(rows) >= 3 else {}
+
+
+def _names_quantity(var: str, qty: str) -> bool:
+    toks = [t for t in re.split(r"_|(?<=[a-z])(?=[A-Z])", var) if t]
+    return any(t.lower() == qty[0] if len(t) == 1 else qty.startswith(t.lower()[:4]) and len(t) >= 3
+               for t in toks)
+
+
+def _raw_data_hints(test_output: str, code: str, component: str, cfg: Config | None) -> str:
+    """Which raw-data registers each raw value of the driver is built from.
+
+    qwen3:4b got the datasheet compensation code right but built the raw values from the
+    wrong bytes of the 0xF7..0xFE burst: pc1050ti bme280-20261113-142556 attempts 6-8 took
+    adc_T from buf[0..2] (0xF7..0xF9, the raw PRESSURE) and adc_P from buf[3..5], so t_fine
+    stayed -66374 (want 104402) for three attempts; mac read 5 bytes from 0xFA and took
+    'raw_press_lsb' from 0xFC. The feedback only showed wrong outputs. Generic: the register
+    descriptions ('0xF7 ... MSB part up[19:12] of the raw pressure') come from the datasheet
+    pages, the byte -> register map from the driver's own read calls."""
+    fails = [l for l in _FAIL_RE.findall(test_output) if re.search(r"\bwant\b", l)]
+    rows = _raw_rows(component, cfg) if fails else {}
+    qtys = sorted({q for _, q, _, _ in rows.values()})
+    if not rows or not any(q in l.lower() or "t_fine" in l for l in fails for q in qtys):
+        return ""
+    consts = _reg_consts(code, component)
+    notes, read, wrong = [], set(), False
+    where: dict[int, str] = {}
+    for body in _func_defs(code).values():
+        regs, sizes = _buffer_regs(body, consts)
+        for v, slot in regs.items():
+            for i, r in slot.items():
+                if r in rows:
+                    read.add(r)
+                    where.setdefault(r, f"{v}[{i}]" if sizes[v] > 1 else v)
+        for var, rhs in _ASSIGN.findall(body):
+            used = [(v, int(i or 0)) for v, i in re.findall(r"\b(\w+)\b(?:\s*\[\s*(\d+)\s*\])?", rhs)
+                    if v in regs and regs[v].get(int(i or 0)) in rows]
+            if not used:
+                continue
+            parts, got = [], set()
+            for v, i in dict.fromkeys(used):
+                r = regs[v][i]
+                got.add(rows[r][1])
+                parts.append(f"{v}[{i}]" if sizes[v] > 1 or i else v)
+                parts[-1] += f" = 0x{r:02X} ({rows[r][0]})"
+            meant = [q for q in qtys if _names_quantity(var, q)]
+            bad = len(meant) == 1 and meant[0] not in got
+            wrong |= bad
+            notes.append(f"- {var} = {' '.join(rhs.split())[:70]}: " + "; ".join(parts)
+                         + (f"  <- WRONG: none of these bytes is the raw {meant[0]}" if bad else ""))
+    unread = sorted(set(rows) - read)
+    if not notes or not (wrong or unread):
+        return ""
+    lines = ["RAW DATA BYTES (datasheet output-data registers vs. the bytes your driver uses; "
+             "buf[k] holds register start + k of its read):"]
+    lines += [f"  0x{r:02X}{f' (bits {lo}..7)' if lo else ''}: {d}" for r, (d, _, _, lo) in sorted(rows.items())]
+    lines += list(dict.fromkeys(notes))[:8]
+    if unread:
+        lines.append("Your reads never fill " + ", ".join(f"0x{r:02X}" for r in unread) + ".")
+    for q in qtys:
+        regs_q = sorted((r for r in rows if rows[r][1] == q), key=lambda r: -rows[r][2])
+        if all(r in where for r in regs_q):
+            terms = []
+            for r in regs_q:
+                _, _, raw_lo, reg_lo = rows[r]
+                t = where[r]
+                t = f"({t} >> {reg_lo})" if reg_lo else t
+                terms.append(f"((int32_t){t} << {raw_lo})" if raw_lo else f"(int32_t){t}")
+            lines.append(f"With your reads, the raw {q} = {' | '.join(terms)};")
+    return "\n".join(lines) + "\nBuild each raw value only from its own registers.\n"
 
 
 _C_TYPES = {"signed short": "int16_t", "unsigned short": "uint16_t",
@@ -2547,6 +2653,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                                           _short_read_hints(prev_out, prev_code, component, header).rstrip(),
                                           _byteswap_hints(prev_out).rstrip(),
                                           _register_coverage_hints(prev_out, prev_code, header).rstrip(),
+                                          _raw_data_hints(prev_out, prev_code, component, cfg).rstrip(),
                                           _layout_hints(prev_out, prev_code, component, cfg).rstrip(),
                                           _formula_hints(prev_out, component, cfg, header).rstrip(),
                                           _offset_hints(prev_out, prev_code, contract,
@@ -2620,6 +2727,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             + _short_read_hints(out, prev_code, component, header)
             + _byteswap_hints(out)
             + _register_coverage_hints(out, prev_code, header)
+            + _raw_data_hints(out, prev_code, component, cfg)
             + _layout_hints(out, prev_code, component, cfg)
             + _formula_hints(out, component, cfg, header)
             + _offset_hints(out, prev_code, contract, component)
