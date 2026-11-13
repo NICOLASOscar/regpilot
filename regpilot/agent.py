@@ -1918,9 +1918,17 @@ def _layout_hints(test_output: str, code: str, component: str, cfg: Config | Non
         if b is None or b - a > 2:
             blocks.append((s, a))
             s = b
-    table = "\n".join(f"{a.replace(chr(10), ' ')}  {f} {bits.strip()}  ({t})" for a, f, bits, t in rows)
+    # Only the rows of the wrong fields when they are a minority: the full table cost 1.4k chars
+    # and, under the context budget, pushed the REFERENCE FORMULAS listing out of every
+    # feedback of bme280-20261113-165431 (mac, attempts 3-7: only dig_H1/H4/H5 wrong, the
+    # 15 right rows quoted again each time; formulas never shown, t_fine 0 until the end).
+    shown = [r for r in rows if r[1] in hit] if 2 * len(hit) < len(rows) else rows
+    table = "\n".join(f"{a.replace(chr(10), ' ')}  {f} {bits.strip()}  ({t})" for a, f, bits, t in shown)
     return (f"REGISTER LAYOUT of {', '.join(sorted(hit)[:6])} (wrong in your driver) - datasheet "
-            f"[{component} p. {best['number']} - {best.get('section', '')}]:\n```\n{table}\n```\n"
+            f"[{component} p. {best['number']} - {best.get('section', '')}"
+            + (f", only the rows of your wrong fields; your other {len(rows) - len(shown)} fields are right"
+               if len(shown) < len(rows) else "")
+            + f"]:\n```\n{table}\n```\n"
             + ("These addresses are NOT one contiguous block: read " if len(blocks) > 1 else "Read ")
             + " and ".join(f"0x{a:02X}..0x{b:02X} ({b - a + 1} bytes)" for a, b in blocks)
             + (" as separate burst reads into separate buffers" if len(blocks) > 1 else " in one burst read")

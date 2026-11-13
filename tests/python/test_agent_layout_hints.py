@@ -16,8 +16,29 @@ class _Cfg:
 def test_layout_quotes_trimming_table_in_two_blocks():
     out = "  FAIL calibration: dig_H2 got 28520 want 26735\n"
     h = _layout_hints(out, "", "bme280", _Cfg())
-    assert "0xA1  dig_H1" in h and "0xE7  dig_H6" in h
+    assert "0xE1 / 0xE2  dig_H2" in h                 # the wrong field's row
     assert "0x88..0xA1 (26 bytes)" in h and "0xE1..0xE7 (7 bytes)" in h
+
+
+@pytest.mark.skipif(not PAGES, reason="datasheet pages not extracted")
+def test_layout_quotes_only_wrong_rows_when_few_fields_fail():
+    # bme280-20261113-165431 (mac): the full 18-row table, quoted for 3 wrong fields, pushed
+    # the REFERENCE FORMULAS listing out of every feedback under the context budget.
+    out = ("  FAIL test_calibration_words:87: dig_H1: got 0 want 75 (register 0xA1)\n"
+           "  FAIL test_calibration_words:90: dig_H4: got 48 want 313\n")
+    h = _layout_hints(out, "", "bme280", _Cfg())
+    assert "0xA1  dig_H1" in h and "dig_H4 [11:4]" in h
+    assert "dig_T1" not in h and "dig_H6" not in h
+    assert "your other 16 fields are right" in h
+    assert "0x88..0xA1 (26 bytes)" in h and "0xE1..0xE7 (7 bytes)" in h
+
+
+@pytest.mark.skipif(not PAGES, reason="datasheet pages not extracted")
+def test_layout_quotes_full_table_when_most_fields_fail():
+    out = "".join(f"  FAIL calibration: dig_{f}: got 1 want 2\n"
+                  for f in ["T1", "T2", "T3", "P1", "P2", "P3", "P4", "P5", "P6", "P7"])
+    h = _layout_hints(out, "", "bme280", _Cfg())
+    assert "0xA1  dig_H1" in h and "0xE7  dig_H6" in h and "fields are right" not in h
 
 
 @pytest.mark.skipif(not PAGES, reason="datasheet pages not extracted")
