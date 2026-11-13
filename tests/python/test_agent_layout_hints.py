@@ -80,3 +80,36 @@ def test_index_map_flags_swapped_bit_positions_and_gives_rewrite():
     ok = code.replace("(b[0] << 8) | b[1]", "b[0] | ((uint16_t)b[1] << 8)").replace(
         "(e[1] << 8) | e[0]", "(e[0] << 4) | (e[1] & 0x0F)")
     assert _index_map_hints(ok, rows, "") == ""
+
+
+def test_index_map_evaluates_constant_index_and_names_where_registers_are():
+    from regpilot.agent import _index_map_hints
+    rows = [("0xA1", "dig_H1", "[7:0]", "unsigned char"),
+            ("0x98 / 0x99", "dig_P6", "[7:0] / [15:8]", "signed short")]
+    code = ("int f(dev_t *dev) {\n  uint8_t b1[26], b2[10];\n"
+            "  hal_i2c_read(dev->addr, 0x88, b1, 26);\n"
+            "  hal_i2c_read(dev->addr, 0x8E, b2, 10);\n"
+            "  dev->calib.dig_H1 = b1[0x8A - 0x88];\n"
+            "  dev->calib.dig_P6 = b2[10] | (b2[11] << 8);\n  return 0;\n}\n")
+    h = _index_map_hints(code, rows, "")
+    assert "b1[2] = register 0x8A" in h and "0xA1 = b1[25]" in h
+    assert "b2[10] = nothing" in h and "0x98 = b1[16], 0x99 = b1[17]" in h
+    ok = code.replace("b1[0x8A - 0x88]", "b1[0xA1 - 0x88]").replace(
+        "dev->calib.dig_P6 = b2[10] | (b2[11] << 8);", "")
+    assert _index_map_hints(ok, rows, "") == ""
+
+
+def test_index_map_reports_registers_no_read_fetched():
+    from regpilot.agent import _index_map_hints
+    rows = [("0xA1", "dig_H1", "[7:0]", "unsigned char")]
+    code = ("int f(dev_t *dev) {\n  uint8_t e[7];\n"
+            "  hal_i2c_read(dev->addr, 0xE1, e, 7);\n"
+            "  dev->calib.dig_H1 = e[0];\n  return 0;\n}\n")
+    assert "0xA1 = not fetched by any of your reads" in _index_map_hints(code, rows, "")
+
+
+def test_register_reads_ignore_comment_arithmetic():
+    from regpilot.agent import _register_reads
+    code = ("int f(void) {\n  uint8_t b[26];\n  hal_i2c_read(0x76, 0x88, b, 26);\n"
+            "  x = b[2]; // 0xA1 - 0x88 = 19, so b[19]\n  return 0;\n}\n")
+    assert _register_reads(code) == [(0x88, 26)]

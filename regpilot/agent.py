@@ -1703,7 +1703,8 @@ def _register_reads(code: str, header: str = "") -> list[tuple[int, int]]:
     Follows one level of wrapper (static int rd(addr, reg, buf) { return hal_i2c_read(addr, reg, buf, 1); })."""
     src = header + "\n" + code
     defs = dict(re.findall(r"#define\s+(\w+)\s+([^\n/]+)", src))
-    defs.update(re.findall(r"\b(\w+)\s*=\s*(0x[0-9A-Fa-f]+|\d+)\s*[,}]", src))
+    # identifiers only: a comment "// 0xA1 - 0x88 = 19, so buf1[19]" made 0x88 resolve to 19
+    defs.update(re.findall(r"\b([A-Za-z_]\w*)\s*=\s*(0x[0-9A-Fa-f]+|\d+)\s*[,}]", src))
     arrays = {n: int(v, 0) for n, v in re.findall(r"\b(\w+)\s*\[\s*(0x[0-9A-Fa-f]+|\d+)\s*\]", code)}
     reads: list[tuple[int, int]] = []
     # wrappers: function name -> (param index of reg or literal, param index of len or literal)
@@ -1926,7 +1927,10 @@ def _layout_hints(test_output: str, code: str, component: str, cfg: Config | Non
     table = "\n".join(f"{a.replace(chr(10), ' ')}  {f} {bits.strip()}  ({t})" for a, f, bits, t in shown)
     return (f"REGISTER LAYOUT of {', '.join(sorted(hit)[:6])} (wrong in your driver) - datasheet "
             f"[{component} p. {best['number']} - {best.get('section', '')}"
-            + (f", only the rows of your wrong fields; your other {len(rows) - len(shown)} fields are right"
+            # after a [CRASH] the checks never ran: mac bme280-20261113-174734 attempt 8 was told
+            # "your other 17 fields are right" while 11 of them were byte-swapped or never read
+            + ((", only the rows of the field on the crashing line" if "[CRASH]" in test_output else
+                f", only the rows of your wrong fields; your other {len(rows) - len(shown)} fields are right")
                if len(shown) < len(rows) else "")
             + f"]:\n```\n{table}\n```\n"
             + ("These addresses are NOT one contiguous block: read " if len(blocks) > 1 else "Read ")
@@ -1974,6 +1978,19 @@ def _buffer_regs(body: str, consts: dict[str, int]) -> tuple[dict[str, dict[int,
     return regs, sizes
 
 
+_BUF_REF = re.compile(r"\b(\w+)\b(?:\s*\[\s*([^\[\]]+?)\s*\])?")
+
+
+def _const_index(expr: str) -> int | None:
+    """Value of an array index made of integer literals, + and - ('0xA1 - 0x88' -> 25);
+    an empty index (plain variable) is 0; None when it uses variables."""
+    expr = (expr or "0").replace(" ", "")
+    if not re.fullmatch(r"[-+]?(?:0[xX][0-9A-Fa-f]+|\d+)(?:[-+](?:0[xX][0-9A-Fa-f]+|\d+))*", expr):
+        return None
+    return sum(int(t, 0) * (-1 if sg == "-" else 1)
+               for sg, t in re.findall(r"([-+]?)(0[xX][0-9A-Fa-f]+|\d+)", expr))
+
+
 def _index_map_hints(code: str, rows: list, component: str) -> str:
     """The layout table plus 'buf[R - start]' was not enough: qwen3:4b kept taking fields
     from the wrong bytes (pc1050ti bme280-20261113-103323 attempts 4-7: dig_H1 = buf1[24],
@@ -1990,9 +2007,8 @@ def _index_map_hints(code: str, rows: list, component: str) -> str:
             field, rhs = m.groups()
             if field not in want:
                 continue
-            used = [(v, int(i or 0)) for v, i in re.findall(r"\b(\w+)\b(?:\s*\[\s*(\d+)\s*\])?", rhs)
-                    if v in regs]
-            if not used:
+            used = [(v, _const_index(i)) for v, i in _BUF_REF.findall(rhs) if v in regs]
+            if not used or None in (i for _, i in used):
                 continue
             got = {regs[v].get(i) for v, i in used}
             if got == want[field]:
@@ -2009,9 +2025,19 @@ def _index_map_hints(code: str, rows: list, component: str) -> str:
             spans = ", ".join(f"{v} = 0x{lo:02X}" + (f"..0x{hi:02X}" if hi > lo else "")
                               for v in dict.fromkeys(v for v, _ in used)
                               for lo, hi in [(min(regs[v].values()), max(regs[v].values()))])
+            # Where the table's registers really are: "The table puts dig_H1 at 0xA1" alone
+            # left qwen3:4b guessing the index for 5 attempts (pc1050ti bme280-20261113-174734:
+            # buf2[0], then buf1[0x8A - 0x88], while its own buf1 read covered 0xA1 at [25]).
+            home = []
+            for a in sorted(want[field]):
+                at = sorted(((v != used[0][0], v, k) for v, ks in regs.items()
+                             for k, r in ks.items() if r == a))
+                home.append(f"0x{a:02X} = {at[0][1]}[{at[0][2]}]" if at else
+                            f"0x{a:02X} = not fetched by any of your reads (extend or add a read)")
             notes.append(f"- {field} = {' '.join(rhs.split())[:90]}; uses {'; '.join(parts)} "
                          f"(your reads: {spans}). The table puts {field} at "
-                         + " / ".join(f"0x{a:02X}" for a in sorted(want[field])) + ".")
+                         + " / ".join(f"0x{a:02X}" for a in sorted(want[field]))
+                         + f"; in your buffers: {', '.join(home)}.")
     if not notes:
         return ""
     return ("YOUR BYTE -> REGISTER MAP (from your own read calls; buf[k] holds register start + k):\n"
@@ -2139,9 +2165,9 @@ def _bit_order_note(field: str, rhs: str, regs: dict[str, dict[int, int]],
         b = bits[k] if k < len(bits) else None
         parts.append((int(m.group(1), 16), rlo, rhi - rlo + 1, int(b.group(2)) if b else 0))
     refs = {}
-    for m in re.finditer(r"\b(\w+)\b(?:\s*\[\s*(\d+)\s*\])?", rhs):
-        v, i = m.group(1), int(m.group(2) or 0)
-        if v not in regs or regs[v].get(i) is None:
+    for m in _BUF_REF.finditer(rhs):
+        v, i = m.group(1), _const_index(m.group(2))
+        if v not in regs or i is None or regs[v].get(i) is None:
             continue
         reg = regs[v][i]
         if reg in refs:
