@@ -347,6 +347,41 @@ def _code_sig(code: str) -> str:
     return re.sub(r"\s+", "", code)
 
 
+def _submission_sig(code: str) -> str:
+    """_code_sig that ignores the order of functions and top-level lines: a single function
+    re-assembled by _restore_missing (the rest appended at the end) is the same submission
+    as the file it came from."""
+    defs = _func_defs(code)
+    rest = code
+    for body in defs.values():
+        rest = rest.replace(body, "\n", 1)
+    parts = [_code_sig(b) for b in defs.values()] + [_code_sig(ln) for ln in rest.splitlines()]
+    return "\n".join(sorted(p for p in parts if p))
+
+
+def _resends(sig: str, prev_sig: str) -> bool:
+    """Nothing new: every function and top-level line of the submission (_submission_sig)
+    is unchanged from the previous one (a one-function answer copied verbatim included)."""
+    return bool(sig and prev_sig) and set(sig.split("\n")) <= set(prev_sig.split("\n"))
+
+
+def _focus_request(test_output: str, contract: dict[str, str], component: str) -> str:
+    """After a resend of identical code, ask for ONE function instead of the whole file.
+    bme280-20261113-152009 (mac): attempt 5 crashed, the harness rolled back to attempt 4,
+    and the 4B model then copied attempt 4 verbatim twice (stall abort at attempt 5 of 8):
+    re-emitting a 190-line file it was just shown is easier for it than editing it.
+    _restore_missing keeps the other functions, so a one-function answer is a full attempt."""
+    names = _failing_names(test_output, contract)
+    if not names:
+        return ""
+    n = names[0]
+    fails = [f"  {msg.strip()}" for t, _, msg in _CHECK_FAIL.findall(test_output)
+             if t[5:] == n or t[5:].startswith(n + "_")][:4]
+    return (f"FOCUS: send ONLY the corrected definition of {component}_{n}() in one ```c block, "
+            "nothing else; the harness keeps your other functions unchanged. It must do: "
+            f"{contract[n]}\n" + ("Its failing checks:\n" + "\n".join(fails) + "\n" if fails else ""))
+
+
 def _byte_helpers(component: str) -> str:
     """Copy-paste single-byte register helpers: small models keep writing &CONST / &(x>>8)."""
     if BUS.get(component) == "SPI":
@@ -699,7 +734,8 @@ def _restore_missing(code: str, prev: str, api: list[str]) -> tuple[str, list[st
     """Small models resend only the functions named in the last feedback and drop the
     rest of the file (link error, one attempt lost). Re-append the model's own previous
     definition of every dropped header function, plus the static helpers and #defines
-    those definitions use that the new file lacks. Returns (code, restored API names)."""
+    those definitions use that the new file lacks (the ones the new code itself uses go
+    before it). Returns (code, restored API names)."""
     new, old = _func_defs(code), _func_defs(prev)
     dropped = [n for n in api if n not in new and n in old]
     if not dropped:
@@ -707,17 +743,34 @@ def _restore_missing(code: str, prev: str, api: list[str]) -> tuple[str, list[st
     macros = {m.group(1): m.group(0) for m in re.finditer(r"^[ \t]*#\s*define\s+(\w+).*$", prev, re.M)}
     have = (set(new) | set(re.findall(r"^[ \t]*#\s*define\s+(\w+)", code, re.M))
             | {"wr", "rd"})          # the harness injects its own byte helpers
-    take, todo = set(), list(dropped)
-    while todo:                      # dependency closure over the previous file
-        n = todo.pop()
-        if n in take or n in have:
-            continue
-        take.add(n)
-        body = old.get(n) or macros[n]
-        todo += [w for w in set(re.findall(r"\b[A-Za-z_]\w*\b", body)) if w in old or w in macros]
-    defs = [macros[n] for n in macros if n in take] + [b for n, b in old.items() if n in take]
-    block = "\n\n".join(defs)
-    return code.rstrip() + "\n\n/* restored by the harness from your previous attempt */\n" + block + "\n", dropped
+    word = lambda t: set(re.findall(r"\b[A-Za-z_]\w*\b", t))
+    known = lambda n: (n in old or n in macros) and n not in have
+
+    def closure(seeds):
+        got, todo = set(), list(seeds)
+        while todo:                  # dependency closure over the previous file
+            n = todo.pop()
+            if n in got or not known(n):
+                continue
+            got.add(n)
+            todo += word(old.get(n) or macros[n])
+        return got
+
+    def emit(names):
+        return "\n\n".join([macros[n] for n in macros if n in names]
+                            + [b for n, b in old.items() if n in names])
+
+    # what the new code itself uses but lacks (a one-function answer calls the previous
+    # file's static helpers and #defines) must come BEFORE it: after its last #include
+    bare = re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", code, flags=re.S))
+    pre = closure(n for n in word(bare) if n not in api)
+    post = closure(dropped) - pre
+    if pre:
+        incs = list(re.finditer(r"^[ \t]*#\s*include\b.*\n?", code, re.M))
+        at = incs[-1].end() if incs else 0
+        code = (code[:at] + "/* restored by the harness from your previous attempt */\n"
+                + emit(pre) + "\n\n" + code[at:])
+    return code.rstrip() + "\n\n/* restored by the harness from your previous attempt */\n" + emit(post) + "\n", dropped
 
 
 _SIG_HEAD = re.compile(r"^([A-Za-z_][\w \t\*]*?)\b(\w+)\s*\(([^;{()]*)\)(\s*[{;])", re.M)
@@ -2492,6 +2545,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     seen_calls: dict[str, dict] = {}   # call key -> the tool message holding its result
     prev_truncated = ""
     prev_sig, prev_out, stalls = "", "", 0
+    focused = False   # the last stall warning asked for one function only
     prev_code = ""
     best = None   # (score, attempt, code, output) of the best tested attempt so far
     compile_streak = 0   # consecutive attempts that did not compile
@@ -2635,8 +2689,8 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         if restored or retyped:
             # keep the history showing the complete file, so the next answer starts from it
             entry["content"] = entry["content"][:m.start(1)] + code + entry["content"][m.end(1):]
-        sig = _code_sig(code)
-        if sig == prev_sig:
+        sig = _submission_sig(code)
+        if _resends(sig, prev_sig):
             # Same code as last attempt (comments aside): at temperature 0 the model is
             # stuck. Warn once with targeted hints, abort if it resends it again.
             stalls += 1
@@ -2659,7 +2713,9 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                                           _offset_hints(prev_out, prev_code, contract,
                                                         component).rstrip()) if h)
                    or "- Read each compiler error and fix that exact line.")
-                + "\nResend the COMPLETE fixed driver in one ```c block."})
+                + ("\n" + focus if (focus := _focus_request(prev_out, contract, component))
+                   else "\nResend the COMPLETE fixed driver in one ```c block.")})
+            focused = bool(focus)
             continue
         prev_sig, prev_code = sig, code
         unknown = _unknown_consts(code, header)
@@ -2668,7 +2724,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             if fixes:
                 code = _apply_renames(code, fixes)
                 entry["content"] = _apply_renames(entry["content"], fixes)
-                prev_sig, prev_code = _code_sig(code), code
+                prev_sig, prev_code = _submission_sig(code), code
                 unknown = [n for n in unknown if n not in fixes]
         if unknown and guard_rounds < 2:
             guard_rounds += 1
@@ -2684,7 +2740,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         if harness.renames:
             prev_code = _apply_renames(code, harness.renames)
             entry["content"] = _apply_renames(entry["content"], harness.renames)
-        if restored:   # after the first line, which is the run's result signature
+        if restored and not focused:   # after the first line, the run's result signature
             head, _, rest = out.partition("\n")
             out = _clip(head + "\nNOTE: your answer left out " + ", ".join(restored) + "; the harness "
                    "kept your previous version of them (end of the file). Always resend the "
@@ -2694,7 +2750,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             out = _clip(head + "\nNOTE: the harness changed the return/parameter types of "
                    + ", ".join(retyped) + " to the exact header prototypes (your parameter names "
                    "kept). Copy the header prototypes exactly.\n" + rest, MAX_FEEDBACK_CHARS)
-        prev_out = out
+        prev_out, focused = out, False
         res.tests = _result_line(out)
         _record_passes(out, prev_code, res.attempts, contract, component, passed)
         log(turn=res.turns, kind="test", attempt=res.attempts, ok=ok, output=out)
@@ -2711,7 +2767,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             say(f"   regression vs attempt {best_att} -> rolled back to its code")
             res.tool_calls["rollbacks"] = res.tool_calls.get("rollbacks", 0) + 1
             entry["content"] = f"```c\n{best_code.rstrip()}\n```"
-            prev_sig, prev_code, prev_out = _code_sig(best_code), best_code, best_out
+            prev_sig, prev_code, prev_out = _submission_sig(best_code), best_code, best_out
             feedback = _regression_note(res.attempts, out, best_att, best_out)
             out = best_out
             compile_streak = 0

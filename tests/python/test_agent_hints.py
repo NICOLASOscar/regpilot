@@ -66,6 +66,42 @@ def test_restore_dropped_functions_with_their_deps():
     assert _restore_missing(PREV, PREV, ["foo_init", "foo_read"]) == (PREV, [])
 
 
+
+def test_restore_puts_helpers_the_new_function_uses_before_it():
+    from regpilot.agent import _func_defs, _restore_missing
+    new = '#include "foo.h"\nint foo_read(foo_dev_t *dev) { return helper(REG_B); }\n'
+    code, restored = _restore_missing(new, PREV, ["foo_init", "foo_read"])
+    assert restored == ["foo_init"]
+    assert code.index("#define REG_B") < code.index("int foo_read")
+    assert code.index("static int helper") < code.index("int foo_read")
+    assert code.count("static int helper") == 1 and "foo_init" in _func_defs(code)
+
+
+def test_submission_sig_ignores_function_order():
+    from regpilot.agent import _restore_missing, _resends, _submission_sig
+    prev = ('#include "foo.h"\n#define REG_A 0x01\n'
+            "int foo_init(foo_dev_t *dev) { return wr(REG_A, 1); }\n"
+            "int foo_read(foo_dev_t *dev) { return 0; }\n")
+    one = '#include "foo.h"\nint foo_read(foo_dev_t *dev) { return 0; }\n'
+    code, _ = _restore_missing(one, prev, ["foo_init", "foo_read"])
+    assert _submission_sig(code) == _submission_sig(prev)
+    assert _resends(_submission_sig(one), _submission_sig(prev))
+    changed = one.replace("return 0", "return 1")
+    assert _submission_sig(_restore_missing(changed, prev, ["foo_init", "foo_read"])[0]) \
+        != _submission_sig(prev)
+    assert not _resends(_submission_sig(changed), _submission_sig(prev))
+
+
+def test_focus_request_names_first_failing_function():
+    from regpilot.agent import _focus_request
+    out = ("[PASS] init_ok\n  FAIL test_set_config_order:108: ctrl_b must be written first\n"
+           "[FAIL] set_config_order\n[FAIL] read_values\nRESULT 1/3 tests passed\n")
+    contract = {"init": "Init.", "set_config": "Write B then A.", "read": "Read."}
+    msg = _focus_request(out, contract, "foo")
+    assert "ONLY the corrected definition of foo_set_config()" in msg
+    assert "Write B then A." in msg and "ctrl_b must be written first" in msg
+    assert _focus_request("[PASS] init_ok\n", contract, "foo") == ""
+
 PROTOS = {
     "foo_set": "int foo_set(foo_dev_t *dev, uint8_t mode);",
     "foo_tx": "int foo_tx(foo_dev_t *dev, const uint8_t *data, uint8_t len);",
