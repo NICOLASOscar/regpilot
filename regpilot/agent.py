@@ -993,6 +993,43 @@ def _implicit_func_hints(names: list[str], component: str) -> list[str]:
     return out
 
 
+_ARG_COUNT = re.compile(r"too (many|few) arguments to function [‘'](\w+)[’'](?:; expected (\d+), have (\d+))?")
+
+
+def _arg_count_hints(test_output: str, component: str) -> list[str]:
+    """Name the exact prototype of each function called with a wrong argument count.
+    Small models pass a length to the harness's single-byte rd()/wr() helpers
+    (rd(addr, 0x88, buf, 26)) and resend it after a generic "check the argument count":
+    show the helper's prototype and the HAL block call to use for multi-byte transfers."""
+    hits = {}
+    for m in _ARG_COUNT.finditer(test_output):
+        hits.setdefault(m.group(2), m)
+    if not hits:
+        return []
+    bus = BUS.get(component, "I2C").lower()
+    helpers = {m.group(1): l.split("{")[0].strip() + ";"
+               for l in _byte_helpers(component).splitlines()
+               if (m := re.search(r"\b(wr|rd)\s*\(", l))}
+    api = {**_header_protos(ROOT / "hal/hal.h"),
+           **(_header_protos(ROOT / f"specs/{component}.h") if component else {})}
+    out = []
+    for name, m in sorted(hits.items()):
+        count = f" (expected {m.group(3)}, you pass {m.group(4)})" if m.group(3) else ""
+        proto = helpers.get(name) or api.get(name)
+        if name in helpers:
+            block = "read" if name == "rd" else "write"
+            line = (f"{name}() moves exactly ONE byte{count}: {proto} "
+                    f"It has no length argument. For several consecutive bytes call the HAL "
+                    f"directly: {api.get(f'hal_{bus}_{block}', f'hal_{bus}_{block}(...)')}")
+        elif proto:
+            line = f"{name}() takes exactly these parameters{count}: {proto}"
+        else:
+            line = (f"{name}() is called with a different number of arguments than its "
+                    f"definition{count}: make every call match the definition.")
+        out.append(line)
+    return out
+
+
 def _redeclared_var_hints(test_output: str, component: str = "") -> list[str]:
     """qwen3:14b inlined the BME280 temperature and pressure compensation in one function,
     both with `int32_t var1` then `int64_t var1`, and resent it three times: gcc's
@@ -1104,8 +1141,7 @@ def _stall_hints(test_output: str, component: str = "") -> str:
     if implicit:
         hints.append("You call functions that are not declared anywhere: use only the header and "
                      "hal.h API.\n" + "\n".join(_implicit_func_hints(implicit, component)))
-    if "too few arguments" in test_output or "too many arguments" in test_output:
-        hints.append("Check the argument count against the prototypes in hal.h and the header.")
+    hints += _arg_count_hints(test_output, component)
     return "\n".join(f"- {h}" for h in hints)
 
 
