@@ -210,6 +210,16 @@ class Harness:
                              "header constants: " + ", ".join(f"{a} -> {b}" for a, b in self.renames.items())
                              + ". Use the header names from now on.\n")
         if cp.returncode != 0:
+            code, fixed = _drop_stray_parens(cp.stderr, code)
+            if fixed:
+                src.write_text(code)
+                (self.run_dir / f"{self.c}.attempt{attempt}.c").write_text(code)
+                cp = subprocess.run(cmd, capture_output=True, text=True)
+                inc_note += ("NOTE: these statements closed one ')' too many; the harness deleted the "
+                             "')' that closed nothing:\n" + "\n".join(fixed)
+                             + "\nCheck this grouping against the datasheet formula and keep every "
+                             "statement balanced from now on.\n")
+        if cp.returncode != 0:
             lines = cp.stderr.splitlines()
             missing = sorted(set(re.findall(r"undefined reference to [`'‘]([A-Za-z_]\w*)", cp.stderr)))
             # error lines + their source context; skip warning context (noise)
@@ -1109,6 +1119,35 @@ def _paren_hints(stderr: str, code: str) -> str:
         if len(out) >= 2:
             break
     return "\n".join(out)
+
+
+def _drop_stray_parens(stderr: str, code: str) -> tuple[str, list[str]]:
+    """Delete the single ')' that closes nothing in a one-line statement the compiler cut
+    with `expected ';' before ')'`. The _paren_hints text did not help: qwen3:4b resent the
+    BME280 temperature line with one surplus ')' in attempts 1, 2 and 7
+    (bme280-20261113-001444-100_95_238_81) and 3-5 (..._100_112_166_114): 6 of 16 attempts
+    lost to one character. The surplus comes from dropping the '(' of `((type)x)` but
+    keeping its ')', so the first ')' that drives the depth below 0 is the one to delete.
+    Only exact single-surplus, single-line cases are touched; returns (code, fixed lines)."""
+    src = code.splitlines(keepends=True)
+    fixed = []
+    for ln in sorted({int(n) for n in re.findall(
+            r"\.c:(\d+):\d+: error: expected [‘'];[’'] before [‘']\)[’'] token", stderr)}):
+        if not 0 < ln <= len(src):
+            continue
+        line = src[ln - 1]
+        body = re.sub(r"//.*", "", line)
+        if (ln > 1 and not re.search(r"[;{}]\s*(//.*)?$", src[ln - 2])) or not body.rstrip().endswith(";") \
+                or body.count(")") - body.count("(") != 1:
+            continue
+        depth = 0
+        for i, ch in enumerate(body):
+            depth += (ch == "(") - (ch == ")")
+            if depth < 0:
+                src[ln - 1] = line[:i] + line[i + 1:]
+                fixed.append(f"  line {ln}: {src[ln - 1].strip()}")
+                break
+    return "".join(src), fixed
 
 
 def _stall_hints(test_output: str, component: str = "") -> str:
