@@ -285,3 +285,14 @@ def test_byteswap_hint_detects_swapped_words_only():
     assert "got 17775 (0x456F) want 28485 (0x6F45)" in h and "got 6396" in h and "got 30166" in h
     assert "got 2777" not in h
     assert _byteswap_hints("  FAIL x:1: dig_H1: got 0 want 75\n  FAIL y:2: temperature 1555, want 2039\n") == ""
+
+
+def test_member_hints_nested_struct_and_parameters():
+    from regpilot.agent import _member_hints
+    out = ("x.c:26:8: error: ‘bme280_dev_t’ has no member named ‘dig_T1’\n"
+           "   26 |     dev->dig_T1 = 0;\n"
+           "x.c:74:9: error: ‘bme280_dev_t’ has no member named ‘osrs_t’\n")
+    (h,) = _member_hints(out, "bme280")
+    assert "`dev->calib.dig_T1`" in h
+    assert "osrs_t are function PARAMETERS" in h
+    assert "dig_T1 are function" not in h

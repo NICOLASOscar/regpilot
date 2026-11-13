@@ -810,8 +810,8 @@ def _header_protos_text(header: str) -> dict[str, str]:
             for m in re.finditer(r"^[\w \t\*]+?\b(\w+)\s*\(([^()]*)\)\s*;", txt, re.M)}
 
 
-def _struct_members(header: str, type_name: str) -> list[str]:
-    """Field names of `typedef struct {...} type_name;` (or `struct type_name {...}`) in a header."""
+def _struct_fields(header: str, type_name: str) -> list[tuple[str, str]]:
+    """(type, name) of each field of `typedef struct {...} type_name;` (or `struct type_name {...}`)."""
     txt = re.sub(r"/\*.*?\*/", "", header, flags=re.S)
     txt = re.sub(r"//[^\n]*", "", txt)
     name = re.escape(type_name.split()[-1])
@@ -819,30 +819,61 @@ def _struct_members(header: str, type_name: str) -> list[str]:
          or re.search(r"struct\s+" + name + r"\s*\{([^{}]*)\}", txt))
     if not m:
         return []
-    names = []
+    fields = []
     for stmt in m.group(1).split(";"):   # `int16_t dig_H4, dig_H5;` declares BOTH names
         decls = re.sub(r"\[[^\]]*\]|:\s*\d+", "", stmt).split(",")
+        base = ""
         for i, d in enumerate(decls):
             w = re.findall(r"\w+", d)
+            if not i and len(w) > 1 and "*" not in d:   # by-value field type (nested struct)
+                base = w[-2]
             if w and (i or len(w) > 1):
-                names.append(w[-1])
-    return names
+                fields.append((base, w[-1]))
+    return fields
+
+
+def _struct_members(header: str, type_name: str) -> list[str]:
+    """Field names of `typedef struct {...} type_name;` (or `struct type_name {...}`) in a header."""
+    return [n for _, n in _struct_fields(header, type_name)]
 
 
 def _member_hints(test_output: str, component: str) -> list[str]:
-    """Invented struct fields (dev->addr ...): list the fields the header really declares."""
+    """Invented struct fields (dev->addr ...): list the fields the header really declares.
+    bme280-20261113-030152 lost both last compiles here: pc1050ti attempt 8 wrote dev->dig_T1
+    for dev->calib.dig_T1 (the field lives in a nested struct member), mac attempt 8 stored the
+    set_config parameters in dev->osrs_t / dev->mode, which the header never declares. Both
+    are now explained from the header: the nested path, or "it is a parameter, use it"."""
     bad: dict[str, set[str]] = {}
     for typ, member in re.findall(r"[‘']((?:struct )?\w+)[’'](?: \{aka [^}]*\})? has no member named "
                                   r"[‘'](\w+)[’']", test_output):
         bad.setdefault(typ, set()).add(member)
     header = ROOT / f"specs/{component}.h"
     text = header.read_text() if component and header.exists() else ""
+    params = {_split_param(a)[1] for a in ",".join(_header_protos_text(text).values()).split(",")
+              if _split_param(a)} if text else set()
     hints = []
     for typ, members in sorted(bad.items()):
-        real = _struct_members(text, typ)
+        fields = _struct_fields(text, typ)
+        real = [n for _, n in fields]
         h = f"{typ} has NO member {', '.join(sorted(members))}."
         if real:
             h += f" Its ONLY members are: {', '.join(real)}. Do not invent fields."
+        nested: dict[str, list[str]] = {}
+        for ftyp, fname in fields:
+            inner = set(_struct_members(text, ftyp)) if ftyp else set()
+            hit = sorted(members & inner)
+            if hit:
+                nested[fname] = hit
+        for fname, hit in nested.items():
+            ptr = next((m for m in re.findall(r"(\w+)\s*->\s*" + re.escape(hit[0]) + r"\b",
+                                               test_output)), "dev")
+            h += (f" {', '.join(hit)} are members of the nested struct `{fname}`: write "
+                  f"`{ptr}->{fname}.{hit[0]}` (not `{ptr}->{hit[0]}`), the same for the others.")
+        loose = sorted(m for m in members & params if not any(m in v for v in nested.values()))
+        if loose:
+            h += (f" {', '.join(loose)} are function PARAMETERS, not struct fields: do not store "
+                  "them in the struct, use the parameter variables directly where you need them "
+                  "(e.g. to build the register value you write).")
         if BUS.get(component) == "SPI":
             h += (" On SPI there is no device address: call wr(reg, v) / rd(reg, &v), "
                   "or hal_spi_write(reg, buf, n) / hal_spi_read(reg, buf, n).")
