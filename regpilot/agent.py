@@ -850,6 +850,41 @@ def _member_hints(test_output: str, component: str) -> list[str]:
     return hints
 
 
+def _conflict_shape_hints(test_output: str, component: str) -> list[str]:
+    """"conflicting types" the generic "copy the prototypes" line did not fix. bme280-20261113-
+    020644 (pc1050ti attempts 6 and 8, mac 4 and 6) kept writing bme280_read(dev, int32_t *temp,
+    int32_t *press, int32_t *humid) for the header's (dev, bme280_data_t *out): the model did
+    not know how to return several values through ONE struct pointer. The mac run also re-typed
+    bme280_calib_t itself. Both explained from the header: the struct's fields, or that the
+    type already exists."""
+    header = ROOT / f"specs/{component}.h"
+    text = header.read_text() if component and header.exists() else ""
+    if not text:
+        return []
+    protos = _header_protos_text(text)
+    first = (_split_param(a.split(",")[0]) for a in protos.values())
+    handles = {re.sub(r"\bstruct\b|\bconst\b|\*", " ", f[0]).split()[-1] for f in first if f and f[2]}
+    hints = []
+    for name, have in dict.fromkeys(re.findall(
+            r"conflicting types for [‘'](\w+)[’'](?:; have [‘']([^’']*)[’'])?", test_output)):
+        if name not in protos and re.search(r"\}\s*" + re.escape(name) + r"\s*;", text):
+            hints.append(f"{name} is already defined in {component}.h, which your file includes: "
+                         "delete your own typedef/struct of it and use the header's type as is.")
+            continue
+        for p in (_split_param(a) for a in protos.get(name, "").split(",")):
+            if not p or not p[2]:
+                continue
+            typ = re.sub(r"\bstruct\b|\bconst\b|\*", " ", p[0]).split()[-1]
+            members = _struct_members(text, typ)
+            if not members or typ in handles or (have and typ in have):
+                continue
+            decl = re.sub(r"\s*\*\s*$", " *", p[0]) + p[1]
+            hints.append(f"{name}() returns its results through ONE parameter `{decl}`, not "
+                         "through separate pointers. Keep the header prototype and assign its "
+                         "fields: " + " ".join(f"{p[1]}->{m} = ...;" for m in members))
+    return hints
+
+
 def _match_header_names(names: list[str], header: str) -> dict[str, tuple[str | None, list[str]]]:
     """Map invented constants (REG_MODEM_CONFIG_3) to the #define the header really has
     (SX1272_REG_MODEM_CONFIG3): small models keep guessing spellings, and gcc's "did you
@@ -1176,6 +1211,7 @@ def _stall_hints(test_output: str, component: str = "") -> str:
     redecl = set(re.findall(r"previous definition of [‘'](\w+)[’'] with type", test_output))
     if conflicts - redecl:
         hints.append("A function signature differs from the header: copy the prototypes exactly.")
+    hints += _conflict_shape_hints(test_output, component)
     implicit = sorted(set(re.findall(r"implicit declaration of function [‘'](\w+)[’']", test_output)))
     if implicit:
         hints.append("You call functions that are not declared anywhere: use only the header and "
