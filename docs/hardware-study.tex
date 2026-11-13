@@ -412,6 +412,77 @@ estimée, et le correctif~\#8 (BME280) n'a été suivi que de 3~exécutions BME2
 ASan, compilation), alors que le meilleur résultat BME280 (4/8 tests) précède ce correctif. Aucune exécution BME280 n'a
 passé plus de 4/8 tests sur le M2.
 
+\subsection{BME280 sur trois plateformes (nuit du 2026-11-12 au 2026-11-13)}\label{sec:bme280_3pf}
+La boucle a lancé 8~séries de BME280 (8~tentatives maximum), soit 20~exécutions~: 7 sur le M2 8~Go, 8 sur la GTX~1050~Ti 4~Go
+et 5 sur la RTX~3060 12~Go. Les deux premières plateformes utilisent Qwen3~4B Instruct-2507 Q4\_K\_M, la RTX~3060 \code{qwen3:14b}.
+\textbf{Aucune exécution n'a réussi (0/20).} Le 14B n'est donc pas, sur cet échantillon, meilleur que le 4B~: son
+meilleur résultat final est 5/8 tests (25/43 vérifications), contre 4/8 (22/43) pour le 4B sur le M2 et aucun test
+complet sur la GTX~1050~Ti (aucun résultat final avec les tests lancés). Les séries ne sont pas comparables strictement~: 6~correctifs du harnais ont été commités entre elles
+(voir ci-dessous), la 3060 n'a fait que 5~exécutions, et une seule exécution par état du harnais n'estime pas la variance.
+
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+Plateforme & Modèle & Exéc. & Réussites & Durée médiane (s) & Tokens générés & tok/s \\
+\midrule
+M2 8~Go          & 4B Q4\_K\_M & 7 & 0 & 2842 & \num{181050} & 9,3 \\
+GTX~1050~Ti 4~Go & 4B Q4\_K\_M & 8 & 0 & 3260 & \num{187974} & 7,2 \\
+RTX~3060 12~Go   & 14B         & 5 & 0 & 944$^{a}$ & \num{83376}$^{a}$ & 22,0$^{a}$ \\
+\bottomrule
+\end{tabular}
+\caption{BME280, nuit du 12 au 13 novembre. Durée = durée totale de l'exécution~; tok/s = \code{tokens\_gen / llm\_seconds}
+de \code{result.json}, pondéré sur toutes les exécutions de la plateforme.
+$^{a}$~Quatre exécutions sur cinq~: la cinquième (0~tentative) a été interrompue par un délai dépassé du serveur LLM
+(voir plus bas) et est exclue de ces trois colonnes.}
+\end{table}
+
+À modèle et quantification identiques, la génération du 4B est de \SI{9.3}{tok/s} sur le M2 (\SIrange{9.0}{9.6}{tok/s} selon
+l'exécution) et de \SI{7.2}{tok/s} sur la GTX~1050~Ti (\SIrange{6.9}{7.7}{tok/s}), soit un rapport de 1,3 en faveur du M2~; les exécutions durent
+\SIrange{2529}{2994}{s} sur le M2 et \SIrange{2842}{3631}{s} sur la 1050~Ti. Sur la RTX~3060, le 14B génère à \SIrange{20.2}{24.6}{tok/s}
+et une exécution dure \SIrange{929}{998}{s} (environ \SI{16}{min}), soit environ 3~fois moins que sur le M2 malgré un modèle 3,5~fois plus gros.
+Le nombre de tours est de 21 à 25 sur le M2, 17 à 23 sur la 1050~Ti et 11 à 12 sur la 3060 (moyennes de
+\num{151604}, \num{111747} et \num{59292} tokens de prompt par exécution). Le nombre de tokens générés par exécution est du même ordre sur
+les trois plateformes (\numrange{19184}{28377}) : l'écart de durée vient du débit, pas du volume généré.
+Ces débits sont inférieurs à ceux de \code{bench/speed.py} (\SIrange{20}{27}{tok/s} sur le M2)~; nous n'avons pas mesuré la cause.
+
+La dernière tentative de chaque exécution se termine ainsi~:
+
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Résultat final & M2 (4B) & 1050~Ti (4B) & 3060 (14B) \\
+\midrule
+Échec de compilation              & 4 & 5 & 2 \\
+Crash du banc de test (ASan/UBSan) & 2 & 3 & 1 \\
+Tests lancés, échec partiel        & 1 (4/8) & 0 & 1 (5/8) \\
+Interruption du serveur LLM        & 0 & 0 & 1 \\
+\midrule
+Total                              & 7 & 8 & 5 \\
+\bottomrule
+\end{tabular}
+\caption{Résultat de la dernière tentative, nuit du 12 au 13 novembre. Les crashs de la 1050~Ti sont tous des
+\code{set\_config\_rejects\_bad\_args} (déréférencement de \code{dev == NULL}, SEGV)~; ceux du M2, des
+\code{init\_ok\_and\_chip\_id} (dépassement de tampon sur la pile)~; celui de la 3060, un FPE
+(\code{check\_measurement}, division par zéro).}
+\end{table}
+
+L'exécution de la 3060 interrompue (série~5, 0~tentative) a attendu \SI{600}{s} sans recevoir de données après \num{678}
+tokens (\code{ReadTimeout}, message \og LLM SERVER TIMEOUT\fg), pour 68~tokens enregistrés dans \code{result.json}~; nous n'avons pas mesuré la
+cause (non diagnostiquée). La 3060 n'apparaît dans aucune des séries suivantes (elle n'a pas été relancée).
+
+Correctifs du harnais commités entre les séries (d'après les analyses de la boucle, chacun ciblant la trace de la série précédente) :
+(\#4)~indice sur le nombre d'arguments quand le modèle passe une longueur à l'assistant de lecture d'un octet \code{rd()}~;
+(\#5)~indice sur une parenthèse fermante en trop dans une formule de compensation sur une ligne~; (\#6)~indice sur le
+déréférencement de \code{dev} sans test de \code{NULL} dans \code{bme280\_set\_config()}~; (\#7)~indice sur les « types en conflit »
+(signature différente de l'en-tête)~; (\#8)~indice sur les « membres inexistants » (champs de calibration dans \code{dev->calib})~;
+(\#9)~renforcement du retour sur le déréférencement de \code{NULL}. Le dernier résultat de la série suivant chaque correctif ne
+montre pas d'effet net~: après \#4, aucune exécution ne finit plus sur l'erreur d'arguments de \code{rd()} (la 3060 finit à 5/8, une exécution seulement)~;
+après \#6, la 1050~Ti finit en erreur de compilation, mais le crash de \code{set\_config} revient dans la série suivant \#8, et la
+série suivant \#9 finit en compilation sur la 1050~Ti~; après \#7, les deux 4B finissent en \og has no member named\fg, puis,
+après \#8 qui cible cette erreur, le M2 finit sur un conflit de types (la cible de \#7). Les erreurs finales changent d'une série à
+l'autre sans disparaître~; nous n'avons pas établi pourquoi. Le seul résultat final partiel du 4B (4/8, M2, après \#9)
+est du même ordre que le 4/8 de la nuit précédente.
+
 \subsection{SX1272 avec Qwen3~8B sur le M2 8~Go : échec d'infrastructure}
 Entre 10\,h\,44 et 11\,h\,26 le 2026-11-10, la boucle a lancé 11~exécutions avec \code{qwen3:8b} sur le M2. Toutes
 (0/11) ont été interrompues par le garde-fou de vitesse (\og LLM SERVER TOO SLOW\fg) après \SIrange{181}{192}{s} et
@@ -486,7 +557,7 @@ que sur le M2 d'après ce test rapide.
 \paragraph{Réserves.} (1)~Un seul essai par modèle, sans répétition~: la variance est inconnue. (2)~Prompt court
 et \num{300}~tokens générés au plus~: le comportement avec les contextes de 4000 à 8000~tokens de l'agent (cache KV, ralentissement)
 n'est pas mesuré. (3)~Les débits de lecture du prompt ne sont pas exploitables. (4)~Rien n'indique, à ce stade, que le 8B ou le
-14B écrive mieux le driver : \textbf{les exécutions complètes SX1272 et BME280 sur la RTX~3060 n'ont pas encore eu lieu}.
+14B écrive mieux le driver : \textbf{les exécutions complètes SX1272 sur la RTX~3060 n'ont pas encore eu lieu} ; le BME280 avec le 14B a été essayé (0/5, section~\ref{sec:bme280_3pf}).
 Les taux de réussite, les itérations, les temps par tâche et la puissance (\code{nvidia-smi}) restent à mesurer avec le
 protocole complet (3~répétitions, tâches de \code{bench/tasks.yaml}).
 
