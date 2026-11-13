@@ -39,6 +39,8 @@ les mesures obtenues. Avec le même modèle (Qwen3~4B), la génération atteint 
 sur la RTX~5080. Les modèles Qwen3~4B, 8B et 14B tiennent à 100\,\% dans les 16~Go de la RTX~5080, et le 14B génère à
 \SI{80}{tok/s} environ. Sur les \runsdone~runs complets de l'agent sur la RTX~5080 (3~modèles, 2~composants, 3~répétitions), aucun ne produit
 un driver qui passe tous les tests, et deux seulement compilent (section~\ref{sec:full_runs}) : la limite observée est la qualité du code généré, pas le matériel.
+Ces runs utilisent une version figée de la boucle agent. Avec une version plus récente de la boucle (33~commits plus loin), Qwen3~4B sur le M2 8~Go
+produit un driver SX1272 qui passe 14 tests sur 14 (90/90 vérifications), et les drivers BME280 atteignent 5 tests sur 8 (section~\ref{sec:harness}).
 Les points non mesurés sont signalés comme tels.
 \textbf{Aucun chiffre de ce document n'est estimé ou extrapolé} : tous viennent des traces
 d'exécution versionnées.
@@ -375,6 +377,25 @@ comprend aussi le traitement des prompts, qui grossissent à chaque tour, et les
 ne passe un seul test, malgré des runs plus longs (jusqu'à \SI{931}{s}). Avec 3~répétitions par configuration et deux runs qui compilent, ce tableau ne permet pas de classer les tailles de modèle
 par taux de réussite.
 
+\section{Effet de la boucle agent à matériel constant}\label{sec:harness}
+Les \runsdone~runs de la RTX~5080 (13~novembre) ont été lancés depuis la branche \code{main} au commit \code{dad8207} (10~novembre).
+En parallèle, une boucle d'amélioration automatique (branche \code{autoloop}) relance l'agent sur le M2 8~Go et la GTX~1050~Ti avec le même modèle
+(\code{qwen3:4b-instruct-2507-q4\_K\_M}) et les mêmes bancs de test. Après chaque série d'échecs, elle analyse les traces et commite un correctif
+de la boucle agent ou du harnais (indices de compilation, rappel du contrat des fonctions en échec, budget de contexte, etc.)~; le modèle et ses poids ne changent pas.
+
+\begin{itemize}
+  \item \textbf{SX1272} : après 43~runs en échec sur le M2, le run du 12~novembre lancé au commit \code{a3ed24e} (33~commits après \code{dad8207})
+        réussit~: \textbf{14 tests sur 14, 90 vérifications sur 90}, en 7~tentatives et \SI{2295}{s} (dont \SI{2274}{s} d'inférence),
+        avec 7~recherches dans la datasheet et 9~lectures de page. Sur la RTX~5080, avec l'ancienne boucle, aucun des 9~runs SX1272 ne compile.
+  \item \textbf{BME280} : sur les runs de la branche \code{autoloop} qui exécutent les tests, le meilleur score est 5~tests sur 8 (28/43 vérifications),
+        atteint 10~fois sur le M2 et la GTX~1050~Ti. Les échecs restants portent sur les formules de compensation
+        (dépassements d'entiers signés) et l'indexation des octets de calibration.
+\end{itemize}
+
+Ce résultat n'est pas un taux de réussite~: la boucle change entre deux runs, et un seul run SX1272 a réussi. Il montre cependant que, à modèle
+et matériel identiques, le passage de 0 à 14/14 tests vient de la boucle agent. Rejouer la campagne de la RTX~5080 avec la dernière version de la boucle
+permettrait de séparer l'effet du matériel (taille de modèle, vitesse) de celui de la boucle~; cette campagne n'a pas été faite.
+
 \section{Discussion}
 Ces deux échecs indiquent des besoins matériels concrets :
 \begin{itemize}
@@ -418,7 +439,8 @@ Les valeurs de mémoire au pic et de consommation électrique n'ont pas été me
 \begin{enumerate}
   \item Corriger la dégénérescence : pénalité de répétition, génération du driver fonction par fonction, et arrêt
         anticipé quand des n-grammes se répètent.
-  \item Atteindre un premier driver BME280 qui passe 8/8 tests, puis passer au SX1272 (mock SPI, tests).
+  \item Atteindre un premier driver BME280 qui passe 8/8 tests (le SX1272 passe 14/14, section~\ref{sec:harness}).
+  \item Rejouer les runs 4B/8B/14B de la RTX~5080 avec la dernière version de la boucle agent, et répéter le run SX1272 réussi pour estimer un taux de réussite.
   \item Écrire \code{bench/tasks.yaml} et \code{bench/run\_bench.py}, puis lancer la campagne sur les 3~plateformes (la campagne de runs complets sur la RTX~5080 est faite, voir section~\ref{sec:full_runs}).
   \item Mesurer la mémoire au pic et la consommation électrique pendant les runs complets.
 \end{enumerate}
@@ -431,6 +453,7 @@ entièrement en mémoire GPU et génère de \SIrange{20}{27}{tok/s}. Sur une RTX
 et les modèles 8B et 14B tiennent aussi entièrement en VRAM, le 14B à \SI{80}{tok/s} environ. Ces débits sont cohérents avec une génération limitée par la
 bande passante mémoire. En revanche, sur les \runsdone~runs complets sur la RTX~5080, aucun ne produit un driver qui passe tous les tests~: le meilleur résultat est de
 3~tests sur 8 pour le BME280 avec Qwen3~8B, les runs du 4B échouent tous à la compilation, et aucun run du 14B ne passe un seul test. Le matériel n'est donc plus le facteur
-limitant~; le prochain levier est la boucle agent elle-même (génération par fonction, lutte contre la dégénérescence).
+limitant~; le levier est la boucle agent elle-même~: avec une version plus récente de cette boucle, Qwen3~4B
+sur le M2 8~Go a produit un driver SX1272 qui passe 14 tests sur 14 (section~\ref{sec:harness}).
 
 \end{document}
