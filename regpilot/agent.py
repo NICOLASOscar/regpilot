@@ -2082,7 +2082,7 @@ def _raw_data_hints(test_output: str, code: str, component: str, cfg: Config | N
             bad = len(meant) == 1 and meant[0] not in got
             wrong |= bad
             notes.append(f"- {var} = {' '.join(rhs.split())[:70]}: " + "; ".join(parts)
-                         + (f"  <- WRONG: none of these bytes is the raw {meant[0]}" if bad else ""))
+                         + (f"  {WRONG_MARK}: none of these bytes is the raw {meant[0]}" if bad else ""))
     unread = sorted(set(rows) - read)
     if not notes or not (wrong or unread):
         return ""
@@ -2422,6 +2422,8 @@ def _cut_middle(text: str, limit: int) -> str:
 # REGISTER LAYOUT of ..., ONE-BYTE READS ..., YOUR BYTE -> REGISTER MAP ...).
 _SECTION_HEAD = re.compile(r"[A-Z][A-Z0-9'/-]{2,}(?: (?:[A-Z0-9'/-]+|->))*(?=[:( ]|$)")
 FIT_OMIT = "[omitted to fit the context window: {}]"
+# Marks a hint line that names one concrete wrong statement of the driver (_raw_data_hints).
+WRONG_MARK = "<- WRONG"
 _MIN_TEST_OUTPUT = 600
 
 
@@ -2464,7 +2466,14 @@ def _fit_feedback(text: str, limit: int) -> str:
     until it fits: drop prose-only hint sections (last first), then shorten the raw test
     output (its first lines are kept), then drop hint sections holding a code block (last
     first). Each dropped title is named so the model knows something was left out, and
-    the closing request is always kept."""
+    the closing request is always kept.
+
+    Prose sections that flag a concrete wrong statement of the driver (WRONG_MARK) go last,
+    after the code-block hints: bme280-20261113-160030 (pc1050ti) built adc_T from the raw
+    PRESSURE bytes at attempts 4, 6 and 8 (t_fine -66374, want 104402), and the RAW DATA BYTES
+    hint saying so was dropped every time as a prose section, while the REFERENCE FORMULAS
+    it kept were already in the driver. An upstream input error must be fixed before
+    any formula can give the right value."""
     if len(text) <= limit:
         return text
     body, _, tail = text.rstrip().rpartition("\n")
@@ -2476,18 +2485,22 @@ def _fit_feedback(text: str, limit: int) -> str:
         omit = len(FIT_OMIT) + sum(len(d) + 2 for d in dropped) if dropped else 0
         return len(head) + sum(len(h) + 1 for h in hints) + omit + len(tail) + 2
 
-    def drop(fenced: bool) -> None:
+    def kind(h: str) -> str:
+        return "flagged" if WRONG_MARK in h and "```" not in h else "code" if "```" in h else "prose"
+
+    def drop(which: str) -> None:
         for i in range(len(hints) - 1, -1, -1):
             if size() <= limit:
                 return
-            if ("```" in hints[i]) == fenced:
+            if kind(hints[i]) == which:
                 dropped.insert(0, _SECTION_HEAD.match(hints[i]).group(0))
                 del hints[i]
 
-    drop(fenced=False)
+    drop("prose")
     if size() > limit and len(head) > _MIN_TEST_OUTPUT:
         head = _keep_first_lines(head, max(_MIN_TEST_OUTPUT, len(head) - (size() - limit)))
-    drop(fenced=True)
+    drop("code")
+    drop("flagged")
     parts = [head, *hints]
     if dropped:
         parts.append(FIT_OMIT.format(", ".join(dropped)))

@@ -76,3 +76,21 @@ def test_feedback_cut_drops_code_hint_last():
     assert len(out) <= 1200
     assert "REFERENCE FORMULAS" in out.split("[omitted")[1]     # named, not silently lost
     assert out.endswith("resend the COMPLETE fixed driver in one ```c block.")
+
+
+def test_feedback_cut_keeps_flagged_wrong_line_hint_last():
+    """A prose hint naming a wrong driver statement (WRONG_MARK) outlives code-block hints:
+    bme280-20261113-160030 (pc1050ti) lost RAW DATA BYTES ('adc_T ... <- WRONG') every time."""
+    from regpilot.agent import WRONG_MARK, _fit_feedback
+    fb = _hinted_feedback().replace(
+        "REQUIRED BEHAVIOUR",
+        "RAW DATA BYTES (registers vs. your bytes):\n"
+        f"- adc_T = (buf[0] << 12): buf[0] = 0xF7 (raw pressure)  {WRONG_MARK}: not the raw temperature\n"
+        "REQUIRED BEHAVIOUR")
+    out = _fit_feedback(fb, 1500)
+    assert len(out) <= 1500
+    kept, _, omitted = out.partition("[omitted")
+    assert WRONG_MARK in kept and "RAW DATA BYTES" not in omitted
+    assert "REFERENCE FORMULAS" in omitted and "ONE-BYTE READS" in omitted
+    assert out.endswith("resend the COMPLETE fixed driver in one ```c block.")
+    assert out.count("\n```") % 2 == 0
