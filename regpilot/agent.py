@@ -1225,6 +1225,35 @@ def _div_zero_hint(before: str, code: str, component: str) -> str:
             "code instead of dividing.\n")
 
 
+def _is_null_deref(addr: str | None, before: str) -> bool:
+    """ASan faults on page 0 (or UBSan's 'null pointer' line): a NULL pointer was used."""
+    return bool(addr and int(addr, 16) < 0x1000) or "null pointer" in before
+
+
+def _null_deref_hint(func: str, line: str, code: str, component: str) -> str:
+    """The generic 'invalid pointer or past the end of a buffer' text made qwen3:4b resize
+    buffers for three attempts while the test was passing NULL on purpose. Say it is NULL,
+    name the pointer parameters and the header's error code meant for NULL arguments."""
+    body = _func_defs(code).get(func, "")
+    head = body[:body.find("{")] if body else ""
+    params = head[head.find("(") + 1:head.rfind(")")]
+    ptrs = [p.group(1) for p in re.finditer(r"\*\s*(\w+)\s*(?:,|$)", params)]
+    header = ROOT / f"specs/{component}.h"
+    err = re.search(r"#\s*define\s+(\w+)\s+-\s*\d+\s*/\*[^*]*\bNULL\b",
+                    header.read_text() if component and header.exists() else "")
+    ret = err.group(1) if err else "the header's parameter-error code"
+    msg = (f"Your driver crashed in {func}() at {component}.c:{line}: it used a NULL pointer -- "
+           "not a buffer-size problem. The test calls the function with a NULL pointer argument on "
+           "purpose and expects it to be rejected.\n")
+    if ptrs:
+        cond = " || ".join(f"{p} == NULL" for p in ptrs)
+        msg += (f"Make the FIRST statement of {func}(): if ({cond}) return {ret}; "
+                "-- before any other use of those pointers.\n")
+    else:
+        msg += f"Check every pointer argument for NULL at the top of {func}() and return {ret}.\n"
+    return msg
+
+
 def _crash_report(out: str, component: str, code: str = "") -> str:
     """AddressSanitizer aborts with a ~2 KB dump (registers, libc frames, build ids) that
     small models cannot use, and the run ends without a RESULT line. Replace the dump with
@@ -1251,6 +1280,8 @@ def _crash_report(out: str, component: str, code: str = "") -> str:
         msg += (f"Your driver crashed in {drv[0]}() at {component}.c:{drv[2]}: an integer division "
                 "(/ or %) by ZERO -- it is not a pointer or buffer problem.\n"
                 + _div_zero_hint(before, code, component))
+    elif drv and _is_null_deref(m.group(2) if m else None, before):
+        msg += _null_deref_hint(drv[0], drv[2], code, component)
     elif drv:
         msg += (f"Your driver crashed in {drv[0]}() at {component}.c:{drv[2]}: that line accesses "
                 "memory through an invalid pointer or past the end of a buffer.\n")
