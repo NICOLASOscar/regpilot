@@ -460,7 +460,7 @@ Interruption du serveur LLM        & 0 & 0 & 1 \\
 Total                              & 7 & 8 & 5 \\
 \bottomrule
 \end{tabular}
-\caption{Résultat de la dernière tentative, nuit du 12 au 13 novembre. Les crashs de la 1050~Ti sont tous des
+\label{tab:bme280_final}\caption{Résultat de la dernière tentative, nuit du 12 au 13 novembre. Les crashs de la 1050~Ti sont tous des
 \code{set\_config\_rejects\_bad\_args} (déréférencement de \code{dev == NULL}, SEGV)~; ceux du M2, des
 \code{init\_ok\_and\_chip\_id} (dépassement de tampon sur la pile)~; celui de la 3060, un FPE
 (\code{check\_measurement}, division par zéro).}
@@ -490,6 +490,97 @@ Entre 10\,h\,44 et 11\,h\,26 le 2026-11-10, la boucle a lancé 11~exécutions av
 compilation et 0~token de code. Chaque exécution dure \SIrange{208}{275}{s} au total. L'analyse automatique a conclu
 à chaque fois à un problème d'infrastructure et n'a modifié aucun code~; nous n'avons pas mesuré la cause (la mémoire
 unifiée de 8~Go est une hypothèse, non vérifiée). Cela ne permet de tirer aucune conclusion sur la capacité du 8B à écrire le driver.
+
+\subsection{Mode pas à pas : squelette puis une fonction à la fois}\label{sec:stepwise}
+\paragraph{Protocole.} Dans les exécutions précédentes, le modèle écrit le fichier \code{.c} entier. Le mode pas à pas
+(\code{python -m regpilot.cli step bme280}, branche \code{stepwise}) change la répartition du travail. (1)~Le harnais génère
+lui-même un squelette qui compile (includes, fonctions utilitaires, un stub pour chaque fonction de l'en-tête). (2)~Il attribue
+chaque test à la fonction qui le «~possède~». (3)~Le modèle n'écrit qu'une fonction à la fois, dans l'ordre
+\code{init}, \code{soft\_reset}, \code{set\_config}, \code{compensate\_T/P/H}, \code{read}. (4)~Chaque essai est inséré dans le
+fichier, compilé et testé~; il est \textbf{rejeté} s'il casse un test déjà réussi, et accepté s'il ne casse rien et améliore le score
+des tests possédés par la fonction (ou le maintient avec un meilleur score total). Le budget est de 4~essais par fonction à la première passe, puis 2~essais supplémentaires sur les fonctions encore en échec (6~au plus), et 14~tours de dialogue au plus par fonction (constantes de \code{stepwise.py}).
+Le score est donc partiel par construction~: «~tests passés~» et «~vérifications~» sont comptés sur le fichier assemblé, et le score par
+fonction sur les seuls tests possédés. Le commit \code{0120280} découpe \code{bme280\_read} en \code{bme280\_compensate\_T/P/H}
+(comme l'API de Bosch)~: l'en-tête passe à 7~fonctions et le banc à 11~tests (54 à 55 vérifications selon les exécutions).
+
+\paragraph{Ce qui a été lancé.} Quatre exécutions, une par configuration, chacune à partir d'un seul lancement~:
+(a)~GTX~1050~Ti, Qwen3~4B Instruct-2507 Q4\_K\_M, \emph{avant} le découpage (8~tests)~; (b)~même modèle et même GPU \emph{après}
+le découpage (11~tests)~; (c)~RTX~3060, \code{qwen3:8b}~; (d)~RTX~3060, \code{qwen3:14b} (c et d après le découpage). Aucune exécution
+pas à pas n'a eu lieu sur le M2. Les chiffres viennent des journaux de la console, des \code{trace.jsonl} et, pour (c) et (d),
+de \code{result.json}~; les données sont dans \code{docs/data/stepwise\_bme280\_runs.csv} et \code{stepwise\_bme280.csv}.
+
+\begin{table}[h]\centering\small
+\setlength{\tabcolsep}{3pt}\begin{tabular}{@{}lrrrrrrrl@{}}
+\toprule
+Config. & Tests & Vérif. & Essais & Tours & Durée (s) & Tokens gén. & tok/s & Fin \\
+\midrule
+(a) 1050 Ti 4B, avant & 5/8  & 27/43 & 8  & 16 & 1672 & \num{11510} & 7,0  & arrêt manuel \\
+(b) 1050 Ti 4B, après & 5/11 & 26/55 & 24 & 55 & 3533 & \num{21155} & 6,1  & timeout$^{b}$ \\
+(c) 3060, 8B                      & 2/11 & 7/26  & 39 & 95 & 620  & \num{20210} & 34,6 & terminée \\
+(d) 3060, 14B                     & 5/11 & 34/55 & 33 & 56 & 983  & \num{21546} & 22,4 & terminée \\
+\bottomrule
+\end{tabular}
+\caption{Mode pas à pas sur le BME280, une exécution par ligne. Durée = durée totale~; tok/s = tokens générés / secondes de LLM (somme des
+tours des \code{trace.jsonl}, ou \code{result.json} pour (c) et (d))~; les tokens de prompt (\numlist{79524;304011;512668;287055})
+sont dans le CSV. Le dernier résultat de (c) ne compte que 26 vérifications, contre 55 pour (b) et (d)~; nous n'avons pas expliqué
+cet écart (les tests ne sont pas tous allés au bout, cause non vérifiée).
+$^{b}$~Interrompue par \code{timeout} (code~124) pendant \code{bme280\_read}~: le code~124 vient de la commande de lancement et n'apparaît
+pas dans le journal~; le journal s'arrête au tour~13 de \code{bme280\_read}, dont le dernier appel (\num{2000} tokens générés en
+\SI{234.7}{s}) est le dernier de la trace.}
+\label{tab:stepwise_runs}
+\end{table}
+
+Par fonction (meilleur score obtenu sur les tests possédés par la fonction, tel que rapporté par \code{result.json} pour (c) et (d),
+et lu dans le journal pour (a) et (b)) :
+
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Fonction (tests possédés) & (a) 4B avant & (b) 4B après & (c) 8B & (d) 14B \\
+\midrule
+\code{init} (3)           & 2/3 & 2/3 & 0/3 & 2/3 \\
+\code{soft\_reset} (1)    & 1/1 & 1/1 & 0/1 & 1/1 \\
+\code{set\_config} (2)    & 2/2 & 1/2 & 0/2 & 0/2 \\
+\code{compensate\_T} (1)  & --- & 0/1 & 0/1 & 1/1 \\
+\code{compensate\_P} (1)  & --- & 0/1 & 1/1 & 0/1 \\
+\code{compensate\_H} (1)  & --- & 0/1 & 1/1 & 0/1 \\
+\code{read} (2)           & 0/2 & 0/2 & 0/2 & 1/2 \\
+\bottomrule
+\end{tabular}
+\caption{Réussite par fonction. En (a), les trois fonctions de compensation n'existent pas (\code{read} les contient). Pour (c) et
+(d), il s'agit de l'état final de \code{result.json}~; pour (a) et (b), du meilleur score possédé vu pendant l'exécution. Ces deux
+définitions ne sont pas identiques~; la somme des colonnes peut donc différer des tests passés du tableau~\ref{tab:stepwise_runs}
+(par exemple 4 contre 5 en (b)). Essais par fonction (c) : 6, 6, 6, 6, 2, 6, 6~; (d) : 6, 1, 6, 1, 6, 6, 6.}
+\label{tab:stepwise_functions}
+\end{table}
+
+\paragraph{Lecture.} (1)~Le mode pas à pas rend la réussite partielle \emph{mesurable} : avec le fichier entier, le résultat est
+binaire pour le critère de succès (0~réussite sur environ 73~exécutions de BME280, total repris des notes du projet et non recompté ici),
+alors qu'ici chaque fonction a un score et le chemin vers la réussite se lit fonction par fonction. (2)~Sur la 1050~Ti, la dernière tentative des 8~exécutions en fichier entier de la nuit du 12 au 13 novembre ne donne jamais un banc
+exécuté (échec de compilation ou crash, tableau~\ref{tab:bme280_final}), alors que la configuration~(a) atteint 5 tests sur 8
+(27/43 vérifications) en 8~essais et 28~minutes. La comparaison est \textbf{non contrôlée}~:
+le harnais, le banc et la tâche diffèrent, et on compare un seul lancement à une série. De plus, le mode pas à pas ne dépasse pas le meilleur
+résultat partiel déjà vu en fichier entier (5/8 pour le 14B sur 3060, même tableau)~: son apport est la mesure et la localisation de l'échec,
+pas (encore) un meilleur score.
+(3)~Après le découpage, le 4B plafonne à 5/11 (26/55)~: il écrit \code{init} et \code{soft\_reset}, mais pas les formules de compensation
+(4 essais chacune, 0/1), et il s'est enlisé dans \code{bme280\_read}, avec des recherches répétées dans la datasheet sur
+\code{dig\_P1} à \code{dig\_P9} et \code{dig\_T1} à \code{dig\_T3}. (4)~Le 14B, 5/11 (34/55) en 983~s, est le meilleur résultat
+du mode, mais ses 5 tests ne sont pas ceux du 4B~: il réussit \code{compensate\_T} et un test de \code{read}, qu'aucune autre
+configuration ne réussit, et échoue \code{set\_config} (0/2) que le 4B avant découpage réussit (2/2). (5)~Le 8B, 2/11 (7/26), est
+le plus mauvais~: il réussit \code{compensate\_P} et \code{compensate\_H} (fonctions pures, sans dépendance à \code{init}) mais aucune des fonctions
+d'initialisation, et plusieurs tests qui dépendent de \code{init} échouent avec \og init failed\fg. Le fichier final du 14B
+plante à l'exécution (dépassement d'indice sur un tableau de 7 octets, \code{bme280.c} ligne~255).
+
+\paragraph{Réserves.} (1)~\textbf{Un seul lancement par configuration}~: la variance est inconnue, et un écart de 2 à 5 tests
+sur 11 est de l'ordre de ce que le hasard du tirage peut produire (les dernières tentatives en fichier entier vont de 0 à 5/8 selon la plateforme). (2)~\textbf{Les modèles ne sont pas comparables} : le 4B est \code{qwen3:4b-instruct-2507} (variante Instruct), le 8B et le 14B sont
+les \code{qwen3:8b} et \code{qwen3:14b} standards (de base, non Instruct-2507)~; l'effet de la taille est donc confondu avec celui de la variante. (3)~Les débits dépendent du GPU et de la taille~: 6,1 à 7,0 tok/s
+sur la 1050~Ti (4B), 34,6 tok/s pour le 8B et 22,4 tok/s pour le 14B sur la 3060, à comparer aux \SIrange{20.2}{24.6}{tok/s} des exécutions complètes du 14B (22,4 ici) et
+aux 53,2 et 32,8~tok/s du test rapide sur 3060 (tableau~\ref{tab:rtx3060}, prompt court, 8B et 14B)~: le 8B est ici nettement plus lent que sur
+le test rapide (34,6 contre 53,2), cause non mesurée. (4)~(b) a été interrompue par le
+\code{timeout} pendant la première passe de \code{read}~: la seconde passe de 2~essais n'a pas eu lieu. (a) a été arrêtée à la main après 8 essais~; ce n'est pas
+une exécution menée à terme, et sa comparaison avec (b) mêle deux changements (banc à 11 tests, découpage de \code{read}). (5)~Une exécution de (c) et (d) dure 10 à 16 minutes,
+(a) et (b) de 28 à 59 minutes~: le coût par essai est donc dominé par le débit, comme dans la section précédente.
+(6)~Les mesures de puissance, de VRAM et de mémoire au pic n'ont pas été faites pour ces exécutions (non mesuré).
 
 \section{Mesures préliminaires sur RTX~3060 12~Go}\label{sec:rtx3060}
 Une troisième machine, celle d'un ami, est accessible via Tailscale~: un PC Windows avec une RTX~3060 de 12~Go de VRAM
@@ -557,7 +648,7 @@ que sur le M2 d'après ce test rapide.
 \paragraph{Réserves.} (1)~Un seul essai par modèle, sans répétition~: la variance est inconnue. (2)~Prompt court
 et \num{300}~tokens générés au plus~: le comportement avec les contextes de 4000 à 8000~tokens de l'agent (cache KV, ralentissement)
 n'est pas mesuré. (3)~Les débits de lecture du prompt ne sont pas exploitables. (4)~Rien n'indique, à ce stade, que le 8B ou le
-14B écrive mieux le driver : \textbf{les exécutions complètes SX1272 sur la RTX~3060 n'ont pas encore eu lieu} ; le BME280 avec le 14B a été essayé (0/5, section~\ref{sec:bme280_3pf}).
+14B écrive mieux le driver : \textbf{les exécutions complètes SX1272 sur la RTX~3060 n'ont pas encore eu lieu} ; le BME280 avec le 14B a été essayé en fichier entier (0/5, section~\ref{sec:bme280_3pf}) puis en mode pas à pas, avec 5~tests sur 11 pour le 14B et 2 pour le 8B (section~\ref{sec:stepwise}).
 Les taux de réussite, les itérations, les temps par tâche et la puissance (\code{nvidia-smi}) restent à mesurer avec le
 protocole complet (3~répétitions, tâches de \code{bench/tasks.yaml}).
 
@@ -565,7 +656,9 @@ protocole complet (3~répétitions, tâches de \code{bench/tasks.yaml}).
 Ces deux échecs indiquent des besoins matériels concrets :
 \begin{itemize}
   \item \textbf{La capacité du modèle} : la dégénérescence répétitive sur du code long et très structuré est un défaut
-        connu des petits modèles. Le 8B et le 14B devraient le réduire~: \todo{taux de réussite par taille de modèle}.
+        connu des petits modèles. Le 8B et le 14B devraient le réduire~: en mode pas à pas, une exécution chacun donne 2/11 tests (8B) et 5/11 (14B), contre 5/11 pour le
+        4B (section~\ref{sec:stepwise})~; avec un lancement par configuration et des variantes de modèle différentes, cela ne montre pas
+        d'effet de la taille. \todo{taux de réussite par taille de modèle, avec répétitions}.
   \item \textbf{La vitesse} : à \SI{4}{tok/s}, un driver de 300~lignes ($\approx$4000~tokens) prend environ \SI{17}{min}
         par tentative. Une boucle de correction en 3 à 5~tentatives dure donc plus d'une heure, ce qui la rend
         inutilisable au quotidien.
@@ -576,6 +669,11 @@ Le M2 8~Go règle déjà le problème de vitesse pour le modèle 4B (section~\re
 tiennent dans la mémoire unifiée, et la génération atteint \SIrange{20}{27}{tok/s}. Reste à savoir si le 8B
 ($\approx$\SI{5}{Go} quantifié) y tient encore avec l'OS.
 \todo{Comparaison M2 8~Go et GPU 16~Go~: mémoire au pic, plus gros modèle exécutable, taux de réussite.}
+
+Le mode pas à pas (section~\ref{sec:stepwise}) déplace le problème~: la réussite partielle devient mesurable fonction par fonction, et ce
+qui bloque est désormais localisé (les formules de compensation pour le 4B~; l'initialisation
+pour le 8B~; \code{set\_config} pour le 14B). Aucune configuration n'a encore dépassé 5/11 tests, et le plus gros modèle essayé (14B) ne fait
+pas mieux en tests que le 4B~: il fait mieux en vérifications (34/55 contre 26/55), ce qui reste un seul lancement chacun.
 
 \section{Limites}
 \begin{itemize}
@@ -591,9 +689,11 @@ tiennent dans la mémoire unifiée, et la génération atteint \SIrange{20}{27}{
 
 \section{Travaux restants}
 \begin{enumerate}
-  \item Corriger la dégénérescence : pénalité de répétition, génération du driver fonction par fonction, et arrêt
-        anticipé quand des n-grammes se répètent.
-  \item Atteindre un premier driver BME280 qui passe 8/8 tests, puis passer au SX1272 (mock SPI, tests).
+  \item Corriger la dégénérescence : pénalité de répétition et arrêt anticipé quand des n-grammes se répètent (la génération
+        fonction par fonction existe désormais, section~\ref{sec:stepwise}).
+  \item Atteindre un premier driver BME280 qui passe 11/11 tests en mode pas à pas (meilleur résultat~: 5/11), puis passer au SX1272 (mock SPI, tests).
+  \item Répéter chaque configuration pas à pas (au moins 3~lancements) et comparer des variantes de modèle équivalentes (Instruct-2507 aux trois tailles)
+        pour séparer l'effet de la taille de celui de la variante~; mesurer la puissance et la VRAM sur la 3060.
   \item Écrire \code{bench/tasks.yaml} et \code{bench/run\_bench.py}, puis lancer la campagne sur les 3~plateformes.
   \item Compléter les sections marquées \todo{\ldots} avec les mesures réelles.
 \end{enumerate}
@@ -603,7 +703,9 @@ L'infrastructure fonctionne et a été validée : la recherche retrouve le bon p
 pour 20~questions sur 20, et le banc de test est vérifié dans les deux sens (un driver vide échoue, la référence passe).
 Sur une GTX~1050~Ti, Qwen3~4B ne tient qu'en partie en VRAM et ne dépasse pas \SI{12}{tok/s}. Il sait chercher la
 bonne information, mais n'a pas encore produit de driver complet. Sur un MacBook Air M2 8~Go, le même modèle tient
-entièrement en mémoire GPU et génère environ 3 fois plus vite (\SIrange{20}{27}{tok/s}). La suite de l'étude mesurera ce qu'apportent les
-modèles plus gros et la mémoire supplémentaire.
+entièrement en mémoire GPU et génère environ 3 fois plus vite (\SIrange{20}{27}{tok/s}). Aucune exécution complète du BME280 n'a réussi, mais le mode pas à pas, où le harnais fournit le squelette et où le modèle écrit
+une fonction à la fois, atteint 5 tests sur 11 avec le 4B (1050~Ti) et avec le 14B (3060), et rend la réussite partielle mesurable~; ces résultats
+reposent sur un seul lancement par configuration. La suite de l'étude mesurera ce qu'apportent les
+modèles plus gros et la mémoire supplémentaire, avec des répétitions.
 
 \end{document}

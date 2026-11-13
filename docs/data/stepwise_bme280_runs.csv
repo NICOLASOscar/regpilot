@@ -1,0 +1,5 @@
+run,gpu,model,split,tests_passed,tests_total,checks_passed,checks_total,attempts,llm_turns,wall_s,llm_s,tokens_gen,tokens_prompt,tok_per_s,end,source
+1050-4b-presplit,GTX 1050 Ti,qwen3:4b-instruct-2507-q4_K_M,no,5,8,27,43,8,16,1672,1642,11510,79524,7.0,manual stop,bme280-step-20261112-144536-100_95_238_81/trace.jsonl
+1050-4b,GTX 1050 Ti,qwen3:4b-instruct-2507-q4_K_M,yes,5,11,26,55,24,55,3533,3452,21155,304011,6.1,timeout (exit 124),bme280-step-20261112-181801-100_95_238_81/trace.jsonl
+3060-8b,RTX 3060,qwen3:8b,yes,2,11,7,26,39,95,620,585,20210,512668,34.6,completed,bme280-step-20261112-181801-100_64_11_108/result.json
+3060-14b,RTX 3060,qwen3:14b,yes,5,11,34,55,33,56,983,960,21546,287055,22.4,completed,bme280-step-20261112-182822-100_64_11_108/result.json

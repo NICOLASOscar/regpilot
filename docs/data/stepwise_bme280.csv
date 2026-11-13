@@ -1,0 +1,26 @@
+run,gpu,model,split,function,attempts,owned_passed,owned_total,source
+1050-4b-presplit,GTX 1050 Ti,qwen3:4b-instruct-2507-q4_K_M,no (8 tests),bme280_init,4,2,3,step-bme280-1050.log
+1050-4b-presplit,GTX 1050 Ti,qwen3:4b-instruct-2507-q4_K_M,no (8 tests),bme280_soft_reset,1,1,1,step-bme280-1050.log
+1050-4b-presplit,GTX 1050 Ti,qwen3:4b-instruct-2507-q4_K_M,no (8 tests),bme280_set_config,2,2,2,step-bme280-1050.log
+1050-4b-presplit,GTX 1050 Ti,qwen3:4b-instruct-2507-q4_K_M,no (8 tests),bme280_read,1,0,2,step-bme280-1050.log
+1050-4b,GTX 1050 Ti,qwen3:4b-instruct-2507-q4_K_M,yes (11 tests),bme280_init,4,2,3,step-bme280-1050-4b.log
+1050-4b,GTX 1050 Ti,qwen3:4b-instruct-2507-q4_K_M,yes (11 tests),bme280_soft_reset,1,1,1,step-bme280-1050-4b.log
+1050-4b,GTX 1050 Ti,qwen3:4b-instruct-2507-q4_K_M,yes (11 tests),bme280_set_config,4,1,2,step-bme280-1050-4b.log
+1050-4b,GTX 1050 Ti,qwen3:4b-instruct-2507-q4_K_M,yes (11 tests),bme280_compensate_T,4,0,1,step-bme280-1050-4b.log
+1050-4b,GTX 1050 Ti,qwen3:4b-instruct-2507-q4_K_M,yes (11 tests),bme280_compensate_P,4,0,1,step-bme280-1050-4b.log
+1050-4b,GTX 1050 Ti,qwen3:4b-instruct-2507-q4_K_M,yes (11 tests),bme280_compensate_H,4,0,1,step-bme280-1050-4b.log
+1050-4b,GTX 1050 Ti,qwen3:4b-instruct-2507-q4_K_M,yes (11 tests),bme280_read,3,0,2,step-bme280-1050-4b.log
+3060-8b,RTX 3060,qwen3:8b,yes (11 tests),bme280_init,6,0,3,bme280-step-20261112-181801-100_64_11_108/result.json
+3060-8b,RTX 3060,qwen3:8b,yes (11 tests),bme280_soft_reset,6,0,1,bme280-step-20261112-181801-100_64_11_108/result.json
+3060-8b,RTX 3060,qwen3:8b,yes (11 tests),bme280_set_config,6,0,2,bme280-step-20261112-181801-100_64_11_108/result.json
+3060-8b,RTX 3060,qwen3:8b,yes (11 tests),bme280_compensate_T,6,0,1,bme280-step-20261112-181801-100_64_11_108/result.json
+3060-8b,RTX 3060,qwen3:8b,yes (11 tests),bme280_compensate_P,2,1,1,bme280-step-20261112-181801-100_64_11_108/result.json
+3060-8b,RTX 3060,qwen3:8b,yes (11 tests),bme280_compensate_H,6,1,1,bme280-step-20261112-181801-100_64_11_108/result.json
+3060-8b,RTX 3060,qwen3:8b,yes (11 tests),bme280_read,6,0,2,bme280-step-20261112-181801-100_64_11_108/result.json
+3060-14b,RTX 3060,qwen3:14b,yes (11 tests),bme280_init,6,2,3,bme280-step-20261112-182822-100_64_11_108/result.json
+3060-14b,RTX 3060,qwen3:14b,yes (11 tests),bme280_soft_reset,1,1,1,bme280-step-20261112-182822-100_64_11_108/result.json
+3060-14b,RTX 3060,qwen3:14b,yes (11 tests),bme280_set_config,6,0,2,bme280-step-20261112-182822-100_64_11_108/result.json
+3060-14b,RTX 3060,qwen3:14b,yes (11 tests),bme280_compensate_T,1,1,1,bme280-step-20261112-182822-100_64_11_108/result.json
+3060-14b,RTX 3060,qwen3:14b,yes (11 tests),bme280_compensate_P,6,0,1,bme280-step-20261112-182822-100_64_11_108/result.json
+3060-14b,RTX 3060,qwen3:14b,yes (11 tests),bme280_compensate_H,6,0,1,bme280-step-20261112-182822-100_64_11_108/result.json
+3060-14b,RTX 3060,qwen3:14b,yes (11 tests),bme280_read,6,1,2,bme280-step-20261112-182822-100_64_11_108/result.json
