@@ -9,6 +9,10 @@ datasheets/*.pdf
 # index vectoriel local
 .chroma/
 data/
+# exception : tableaux générés par bench/summarize_runs.py, inclus par le rapport
+!docs/data/
+docs/data/*
+!docs/data/full_runs*.tex
 # config locale (peut contenir des chemins perso)
 config.yaml
 # sorties de l'agent

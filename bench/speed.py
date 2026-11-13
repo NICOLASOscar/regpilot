@@ -1,6 +1,6 @@
 """Raw inference speed probe: prompt-eval and generation tok/s at several context sizes.
 
-Usage: python bench/speed.py <ollama_host> <label>
+Usage: python bench/speed.py <ollama_host> <label> [model]
 Writes bench/results/speed-<label>.json. Same model, seed, temperature and num_ctx on every platform.
 """
 import json
@@ -19,6 +19,8 @@ TARGET_PROMPT = [500, 2000, 6000]  # approximate prompt sizes in tokens
 REPS = 3
 
 host, label = sys.argv[1].rstrip("/"), sys.argv[2]
+if len(sys.argv) > 3:  # optional model override (8B/14B tiers of the hardware study)
+    MODEL = sys.argv[3]
 root = Path(__file__).resolve().parents[1]
 doc = fitz.open(root / "datasheets" / "bme280.pdf")
 text = "\n".join(doc[i].get_text() for i in range(len(doc)))

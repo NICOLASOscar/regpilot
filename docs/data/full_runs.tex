@@ -1,0 +1,19 @@
+\begin{table}[h]\centering\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrrrlrrr@{}}
+\toprule
+Composant & Modèle & Runs & Réussis & Compilent & Meilleur résultat & Durée méd. & Tentatives & tok/s \\
+ & & & & & aux tests & (s) & méd. (min--max) & boucle \\
+\midrule
+BME280 & Qwen3 4B & 3/3 & 0/3 & 0/3 & -- & 229 & 8 & 97 \\
+BME280 & Qwen3 8B & 3/3 & 0/3 & 1/3 & 3/8 (17/43) & 313 & 5 (4--8) & 96 \\
+BME280 & Qwen3 14B & 3/3 & 0/3 & 1/3 & -- & 425 & 8 (3--8) & 65 \\
+\midrule
+SX1272 & Qwen3 4B & 3/3 & 0/3 & 0/3 & -- & 104 & 6 (4--8) & 109 \\
+SX1272 & Qwen3 8B & 3/3 & 0/3 & 0/3 & -- & 312 & 8 & 88 \\
+SX1272 & Qwen3 14B & 3/3 & 0/3 & 0/3 & -- & 435 & 8 & 66 \\
+\bottomrule
+\end{tabular}
+\caption{Runs complets de l'agent sur la RTX~5080 louée (\textbf{18/18~runs} terminés au moment de la génération de ce tableau. « Réussis » = le code compile et passe 100\,\% des tests~; « Compilent » = le code compile (les tests s'exécutent ou plantent à l'exécution)~; « Meilleur résultat » = tests (vérifications) du meilleur run qui compile~; « tok/s boucle » = tokens générés / temps LLM, médiane, soit un débit effectif qui inclut le traitement du prompt et le réseau. Données~: \code{private/pod5080\_runs.jsonl}, via \code{bench/summarize\_runs.py}.)}
+\label{tab:full_runs}
+\end{table}
