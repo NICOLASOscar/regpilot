@@ -39,3 +39,23 @@ def test_index_map_names_the_register_each_byte_holds():
     ok = code.replace("buf[24]", "buf[25]").replace(
         "dev->calib.dig_H2 = buf[25] | (buf[26] << 8);", "")
     assert _index_map_hints(ok, rows, "") == ""
+
+
+def test_index_map_flags_swapped_bit_positions_and_gives_rewrite():
+    from regpilot.agent import _index_map_hints
+    rows = [("0x88 / 0x89", "dig_T1", "[7:0] / [15:8]", "unsigned short"),
+            ("0xE4 / 0xE5[3:0]", "dig_H4", "[11:4] / [3:0]", "signed short"),
+            ("0xE5[7:4] / 0xE6", "dig_H5", "[3:0] / [11:4]", "signed short")]
+    code = ("int f(dev_t *dev) {\n  uint8_t b[2], e[3];\n"
+            "  hal_i2c_read(dev->addr, 0x88, b, 2);\n"
+            "  hal_i2c_read(dev->addr, 0xE4, e, 3);\n"
+            "  dev->calib.dig_T1 = (b[0] << 8) | b[1];\n"
+            "  dev->calib.dig_H4 = (e[1] << 8) | e[0];\n"
+            "  dev->calib.dig_H5 = (e[2] << 4) | (e[1] >> 4);\n  return 0;\n}\n")
+    h = _index_map_hints(code, rows, "")
+    assert "Write: dig_T1 = (uint16_t)((b[1] << 8) | b[0]);" in h
+    assert "Write: dig_H4 = (int16_t)(((int8_t)e[0] * 16) | (e[1] & 0xF));" in h
+    assert "dig_H5" not in h          # already correct
+    ok = code.replace("(b[0] << 8) | b[1]", "b[0] | ((uint16_t)b[1] << 8)").replace(
+        "(e[1] << 8) | e[0]", "(e[0] << 4) | (e[1] & 0x0F)")
+    assert _index_map_hints(ok, rows, "") == ""

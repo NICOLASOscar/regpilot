@@ -1893,6 +1893,7 @@ def _index_map_hints(code: str, rows: list, component: str) -> str:
     consts = {k: int(v, 0) for k, v in re.findall(
         r"^\s*#\s*define\s+(\w+)\s+\(?\s*(0x[0-9A-Fa-f]+|\d+)\s*\)?", text, re.M)}
     want = {f: {int(a, 16) for a in re.findall(r"0x([0-9A-Fa-f]{2})", a0)} for a0, f, _, _ in rows}
+    layout = {f: (a0, bits, t) for a0, f, bits, t in rows}
     notes = []
     for body in _func_defs(code).values():
         regs: dict[str, dict[int, int]] = {}
@@ -1922,6 +1923,9 @@ def _index_map_hints(code: str, rows: list, component: str) -> str:
                 continue
             got = {regs[v].get(i) for v, i in used}
             if got == want[field]:
+                note = _bit_order_note(field, rhs, regs, layout[field])
+                if note:
+                    notes.append(note)
                 continue
             parts = []
             for v, i in dict.fromkeys(used):
@@ -1940,6 +1944,69 @@ def _index_map_hints(code: str, rows: list, component: str) -> str:
     return ("YOUR BYTE -> REGISTER MAP (from your own read calls; buf[k] holds register start + k):\n"
             + "\n".join(dict.fromkeys(notes[:12]))
             + "\nFix each listed field so it uses exactly the bytes of the table's registers.\n")
+
+
+_C_TYPES = {"signed short": "int16_t", "unsigned short": "uint16_t",
+            "signed char": "int8_t", "unsigned char": "uint8_t"}
+
+
+def _bit_order_note(field: str, rhs: str, regs: dict[str, dict[int, int]],
+                    layout: tuple[str, str, str]) -> str:
+    """The right registers, combined with the wrong shifts. qwen3:4b kept writing
+    (buf[0] << 8) | buf[1] for LSB-first words (pc1050ti bme280-20261113-112436 attempts 6-8)
+    and (h4_h << 8) | h4_l for a 12-bit nibble field (mac, same night), although the generic
+    BYTE ORDER line and 'word = buf[i] | (buf[i+1] << 8)' were in every feedback. Compare
+    the shift the driver applies to each byte with the one the table's bit ranges imply
+    ('0x89 [15:8]' -> << 8, '0xE5[7:4] [3:0]' -> >> 4 & 0x0F) and spell out the expression
+    in the driver's own variable names."""
+    addr_col, bits_col, ctype = layout
+    if "*" in rhs:
+        return ""
+    parts = []   # (register, reg_lo, reg_width, field_lo)
+    bits = [re.search(r"\[(\d+):(\d+)\]", b) for b in bits_col.split("/")]
+    for k, a in enumerate(addr_col.split("/")):
+        m = re.search(r"0x([0-9A-Fa-f]{2})(?:\[(\d):(\d)\])?", a)
+        if not m:
+            return ""
+        rhi, rlo = (int(m.group(2)), int(m.group(3))) if m.group(2) else (7, 0)
+        b = bits[k] if k < len(bits) else None
+        parts.append((int(m.group(1), 16), rlo, rhi - rlo + 1, int(b.group(2)) if b else 0))
+    refs = {}
+    for m in re.finditer(r"\b(\w+)\b(?:\s*\[\s*(\d+)\s*\])?", rhs):
+        v, i = m.group(1), int(m.group(2) or 0)
+        if v not in regs or regs[v].get(i) is None:
+            continue
+        reg = regs[v][i]
+        if reg in refs:
+            return ""   # same register used twice: not a plain combination
+        t = re.match(r"\s*(?:>>\s*(\d+))?\s*(?:&\s*(0[xX][0-9A-Fa-f]+|\d+))?\s*\)*\s*(?:<<\s*(\d+))?",
+                     rhs[m.end():])
+        shift = int(t.group(3) or 0) - int(t.group(1) or 0)
+        refs[reg] = (m.group(0).replace(" ", ""), shift, t.group(2) is not None or bool(t.group(1)))
+    if set(refs) != {r for r, *_ in parts}:
+        return ""
+    wrong, terms = False, []
+    for reg, rlo, width, flo in sorted(parts, key=lambda p: -p[3]):
+        ref, shift, masked = refs[reg]
+        need = flo - rlo
+        wrong |= shift != need or (width < 8 and not masked)
+        term = ref
+        if rlo:
+            term = f"({term} >> {rlo})"
+        if width < 8:
+            term = f"({term} & 0x{(1 << width) - 1:X})"
+        if flo:
+            if ctype.startswith("signed") and width == 8 and flo + width < (16 if "short" in ctype else 8):
+                # top byte of a narrower signed field: sign-extend (* not <<: no UB on negatives)
+                term = f"((int8_t){term} * {1 << flo})"
+            else:
+                term = f"({term} << {flo})"
+        terms.append(term)
+    if not wrong:
+        return ""
+    return (f"- {field} = {' '.join(rhs.split())[:90]}: right registers, wrong bit positions "
+            f"(table: {' '.join(addr_col.split())} = {' '.join(bits_col.split())}). "
+            f"Write: {field} = ({_C_TYPES.get(ctype, ctype)})({' | '.join(terms)});")
 
 
 def _formula_hints(test_output: str, component: str, cfg: Config | None) -> str:
