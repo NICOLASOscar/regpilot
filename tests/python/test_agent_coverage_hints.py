@@ -45,7 +45,9 @@ def test_formula_hint_quotes_compensation_page_ascii():
     if not (cfg.path("data_dir") / "pages" / "bme280.json").exists():
         import pytest
         pytest.skip("datasheet pages not extracted")
-    h = _formula_hints(OUT, "bme280", cfg)
+    h = _formula_hints(OUT, "bme280", cfg)  # no header: verbatim page
+    hc = _formula_hints(OUT, "bme280", cfg, (ROOT / "specs" / "bme280.h").read_text())
+    assert "4.2.3 Compensation formulas" in hc and "dev->t_fine = var1 + var2;" in hc and "BME280_S32_t" not in hc
     assert "4.2.3 Compensation formulas" in h
     assert "dig_T1<<1" in h.replace(" ", "") and "419430400" in h  # humidity tail from next page
     assert "\u2013" not in h

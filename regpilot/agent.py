@@ -2009,7 +2009,85 @@ def _bit_order_note(field: str, rhs: str, regs: dict[str, dict[int, int]],
             f"Write: {field} = ({_C_TYPES.get(ctype, ctype)})({' | '.join(terms)});")
 
 
-def _formula_hints(test_output: str, component: str, cfg: Config | None) -> str:
+_DS_INT_TYPE = re.compile(r"\b\w+_([SU])(8|16|32|64)_t\b")   # datasheet typedefs: BOSCH_S32_t, ..._U64_t
+_C_LINE_END = re.compile(r"[;{}]\s*$")
+_FN_HEAD = re.compile(r"^([A-Za-z_][\w \t\*]*?)\b(\w+)\s*\(([^;{}()]*)\)\s*\{?$")
+
+
+def _struct_paths(header: str) -> tuple[dict[str, str], str]:
+    """Header struct field -> C access path through the API's device pointer (`dig_T1` ->
+    `dev->calib.dig_T1`, `t_fine` -> `dev->t_fine`), plus the `type *name` parameter itself."""
+    for params in _header_protos_text(header).values():
+        m = re.match(r"\s*(\w+)\s*\*\s*(\w+)", params)
+        if not m or not _struct_fields(header, m.group(1)):
+            continue
+        typ, name = m.groups()
+        paths = {}
+        for ftype, f in _struct_fields(header, typ):
+            sub = _struct_fields(header, ftype) if ftype else []
+            paths.update({s: f"{name}->{f}.{s}" for _, s in sub})
+            if not sub:
+                paths[f] = f"{name}->{f}"
+        return paths, f"{typ} *{name}"
+    return {}, ""
+
+
+def _c_listing(text: str, header: str) -> str:
+    """Rewrite a datasheet reference-code listing as C that fits the driver's header: one line per
+    statement (a wrapped line lost its `>> 12` tail in the 4B runs), prose dropped, datasheet
+    integer typedefs -> <stdint.h> types, globals/calibration names -> the header's struct paths
+    (with the device pointer added as first parameter). "" if the text holds no C function."""
+    lines, cur = [], ""
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s.startswith("//"):
+            s = re.sub(r"\s*//.*$", "", s)  # `return 0; // note` would hide the `;`
+        if not s:
+            continue
+        if cur.startswith("//"):          # a comment wrapped onto a prose-looking line
+            if not (s.startswith("//") or _C_LINE_END.search(s) or _FN_HEAD.match(s)):
+                cur += " " + s
+                continue
+            lines.append(cur)
+            cur = ""
+        if cur:                           # a statement wrapped onto several lines
+            cur += " " + s
+        elif s.startswith("//") or _C_LINE_END.search(s) or _FN_HEAD.match(s) or lines:
+            cur = s                       # prose before the first code line is dropped
+        if cur and not cur.startswith("//") and (_C_LINE_END.search(cur) or s == "{"):
+            lines.append(cur)
+            cur = ""
+    if cur:
+        lines.append(cur)
+    # statements were joined up to their `{`, so a function definition is one `... f(...) {` line
+    if not any(_FN_HEAD.match(l) and l.endswith("{") for l in lines):
+        return ""
+    start = next(i for i, l in enumerate(lines) if l.startswith("//") or _FN_HEAD.match(l)
+                 or re.match(r"[A-Za-z_]\w*\s+\w+\s*;$", l))
+    lines = lines[start:]
+    paths, dev = _struct_paths(header)
+    out = []
+    for l in lines:
+        l = _DS_INT_TYPE.sub(lambda m: ("u" if m.group(1) == "U" else "") + f"int{m.group(2)}_t", l)
+        if l.startswith("//"):
+            out.append(l)
+            continue
+        g = re.match(r"(?:\w+\s+)+(\w+)\s*;$", l)
+        if g and g.group(1) in paths:     # `int32_t t_fine;` global -> lives in the struct now
+            out.append(f"// ({g.group(1)} is {paths[g.group(1)]})")
+            continue
+        f = _FN_HEAD.match(l)
+        if f and dev and any(re.search(rf"\b{re.escape(p)}\b", "\n".join(lines)) for p in paths):
+            ps = f.group(3).strip()
+            l = f"static {f.group(1).strip()} {f.group(2)}({dev}{', ' + ps if ps and ps != 'void' else ''})" \
+                + (" {" if l.endswith("{") else "")
+        else:
+            l = re.sub(r"\b\w+\b", lambda m: paths.get(m.group(0), m.group(0)), l)
+        out.append(l)
+    return "\n".join(out)
+
+
+def _formula_hints(test_output: str, component: str, cfg: Config | None, header: str = "") -> str:
     """When computed physical values are wrong, quote the datasheet page with the reference formulas.
 
     Generic: picks the page whose section title mentions formulas/compensation/conversion and whose
@@ -2044,6 +2122,14 @@ def _formula_hints(test_output: str, component: str, cfg: Config | None) -> str:
         if not re.match(r"\s*\d+(?:\.\d+)*\.?\s+[A-Z]", nxt):
             text += "\n" + nxt.strip()
     text = text.replace("\u2013", "-").replace("\u2212", "-").replace("\u2019", "'")
+    code = _c_listing(text, header) if header else ""
+    if code:
+        return ("REFERENCE FORMULAS: your computed values are wrong. Below is the datasheet code "
+                f"[{component} p. {best['number']} - {best['section']}], already converted to your "
+                "header's types and struct fields. Paste these functions into your driver EXACTLY "
+                "as written (do not retype, shorten or merge the statements) and call them from "
+                "your read function on the raw values, in the order they are listed (a value one "
+                "function stores is read by the next ones).\n```c\n" + code[:4000] + "\n```\n")
     return ("REFERENCE FORMULAS: your computed values are wrong. Copy the datasheet code below EXACTLY "
             "(same shifts, same casts, same operand order; use 64-bit where it does), only renaming "
             f"variables to your struct fields. [{component} p. {best['number']} - {best['section']}]\n"
@@ -2382,7 +2468,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                                           _byteswap_hints(prev_out).rstrip(),
                                           _register_coverage_hints(prev_out, prev_code, header).rstrip(),
                                           _layout_hints(prev_out, prev_code, component, cfg).rstrip(),
-                                          _formula_hints(prev_out, component, cfg).rstrip(),
+                                          _formula_hints(prev_out, component, cfg, header).rstrip(),
                                           _offset_hints(prev_out, prev_code, contract,
                                                         component).rstrip()) if h)
                    or "- Read each compiler error and fix that exact line.")
@@ -2455,7 +2541,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             + _byteswap_hints(out)
             + _register_coverage_hints(out, prev_code, header)
             + _layout_hints(out, prev_code, component, cfg)
-            + _formula_hints(out, component, cfg)
+            + _formula_hints(out, component, cfg, header)
             + _offset_hints(out, prev_code, contract, component)
             + _failing_contract(out, contract, component)
             + _contract_reg_hints(out, prev_code, header, contract, component)
