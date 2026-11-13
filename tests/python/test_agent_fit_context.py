@@ -20,7 +20,7 @@ def test_protected_tail_is_cut_to_fit():
     fb = msgs[3]["content"]
     assert FIT_CUT in fb and fb.startswith("Test harness output for attempt 7:")
     assert fb.endswith("resend the COMPLETE fixed driver in one ```c block.")
-    assert fb.split(FIT_CUT)[0].count("```") % 2 == 0   # closing request not inside a fence
+    assert fb.rpartition("\n")[0].count("```") % 2 == 0   # closing request not inside a fence
 
 
 def test_fitting_history_untouched():
@@ -28,3 +28,51 @@ def test_fitting_history_untouched():
     before = [m["content"] for m in msgs]
     _fit_context(msgs, 100000, lambda lv: "t", 0)
     assert [m["content"] for m in msgs] == before
+
+
+def _hinted_feedback() -> str:
+    test_out = "\n".join(f"  FAIL check_measurement:{i}: value got {i}, want {i + 1}" for i in range(60))
+    listing = "\n".join(f"var{i} = (var{i - 1} * {i}) >> 3;" for i in range(1, 60))
+    return ("Test harness output for attempt 2:\n```\n" + test_out + "\nRESULT 4/8 tests passed\n```\n"
+            "ONE-BYTE READS INTO WIDER DESTINATIONS: rd() reads exactly ONE register:\n"
+            + "- `rd(dev, 0x88, &x)`: x is 2 bytes wide.\n" * 20
+            + "REFERENCE FORMULAS: your computed values are wrong. Paste these:\n```c\n"
+            + listing + "\n```\n"
+            "REQUIRED BEHAVIOUR of the failing functions:\n" + "- step\n" * 30
+            + "Find the cause in the datasheet if needed, then resend the COMPLETE fixed driver "
+              "in one ```c block.")
+
+
+def test_feedback_cut_keeps_code_blocks_whole():
+    from regpilot.agent import _fit_feedback
+    fb = _hinted_feedback()
+    listing_start, listing_end = "var1 = (var0 * 1) >> 3;", "var59 = (var58 * 59) >> 3;"
+    out = _fit_feedback(fb, len(fb) - 2000)
+    assert len(out) <= len(fb) - 2000
+    assert listing_start in out and listing_end in out          # code block never split
+    assert "ONE-BYTE READS" not in out.split("[omitted")[0]     # prose hints go first
+    assert "[omitted to fit the context window: ONE-BYTE READS INTO WIDER DESTINATIONS, " \
+           "REQUIRED BEHAVIOUR]" in out
+    assert out.startswith("Test harness output for attempt 2:\n```\n  FAIL check_measurement:0:")
+    assert out.endswith("resend the COMPLETE fixed driver in one ```c block.")
+    assert out.count("\n```") % 2 == 0                          # every fence closed
+
+
+def test_feedback_cut_shortens_test_output_before_code_hints():
+    from regpilot.agent import _fit_feedback
+    fb = _hinted_feedback()
+    out = _fit_feedback(fb, 3200)
+    assert len(out) <= 3200
+    assert "var59 = (var58 * 59) >> 3;" in out
+    assert FIT_CUT.strip() in out and "FAIL check_measurement:0:" in out
+    assert "FAIL check_measurement:59:" not in out
+    assert out.count("\n```") % 2 == 0
+
+
+def test_feedback_cut_drops_code_hint_last():
+    from regpilot.agent import _fit_feedback
+    fb = _hinted_feedback()
+    out = _fit_feedback(fb, 1200)
+    assert len(out) <= 1200
+    assert "REFERENCE FORMULAS" in out.split("[omitted")[1]     # named, not silently lost
+    assert out.endswith("resend the COMPLETE fixed driver in one ```c block.")

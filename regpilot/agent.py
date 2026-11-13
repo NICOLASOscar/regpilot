@@ -2229,8 +2229,8 @@ def _fit_context(messages: list[dict], max_chars: int, compact, level: int) -> i
     # Last resort: the latest driver and its feedback alone overflow the budget
     # (bme280-20261113-091843: rolled-back code + a regression note quoting the best run's
     # output and hints reached 23k chars; the server then refused the request or cut the
-    # model's tool call to invalid JSON). Keep only the driver's code block, then cut the
-    # middle of its feedback, keeping its start (test output) and closing request.
+    # model's tool call to invalid JSON). Keep only the driver's code block, then shrink its
+    # feedback section by section (_fit_feedback).
     drv = messages[code_idx[-1]]
     m = _main_block(drv["content"])
     if m and len(drv["content"]) > len(m.group(0)):
@@ -2239,7 +2239,7 @@ def _fit_context(messages: list[dict], max_chars: int, compact, level: int) -> i
              key=lambda x: len(x["content"]), default=None)
     over = _prompt_chars(messages) - max_chars
     if fb and over > 0:
-        fb["content"] = _cut_middle(fb["content"], len(fb["content"]) - over)
+        fb["content"] = _fit_feedback(fb["content"], len(fb["content"]) - over)
     return level
 
 
@@ -2257,6 +2257,86 @@ def _cut_middle(text: str, limit: int) -> str:
     if head.count("```") % 2:   # do not leave the closing request inside a code fence
         head += "\n```"
     return head + FIT_CUT + tail
+
+
+# Start of a hint section in harness feedback: an all-caps title (REFERENCE FORMULAS:,
+# REGISTER LAYOUT of ..., ONE-BYTE READS ..., YOUR BYTE -> REGISTER MAP ...).
+_SECTION_HEAD = re.compile(r"[A-Z][A-Z0-9'/-]{2,}(?: (?:[A-Z0-9'/-]+|->))*(?=[:( ]|$)")
+FIT_OMIT = "[omitted to fit the context window: {}]"
+_MIN_TEST_OUTPUT = 600
+
+
+def _feedback_sections(text: str) -> list[str]:
+    """Split feedback into sections, each starting at an all-caps hint title found outside a
+    code fence; section 0 is everything before the first title (the test output)."""
+    sections, cur, fenced = [], [], False
+    for line in text.split("\n"):
+        if not fenced and cur and _SECTION_HEAD.match(line):
+            sections.append("\n".join(cur))
+            cur = []
+        cur.append(line)
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+    sections.append("\n".join(cur))
+    return sections
+
+
+def _keep_first_lines(text: str, limit: int) -> str:
+    """The first whole lines of text within about `limit` chars, then a cut marker; a code
+    fence left open is closed after the marker."""
+    keep, n, fenced = [], len(FIT_CUT) + 4, False
+    for line in text.split("\n"):
+        if n + len(line) + 1 > limit:
+            break
+        keep.append(line)
+        n += len(line) + 1
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+    return "\n".join(keep) + FIT_CUT.rstrip("\n") + ("\n```" if fenced else "")
+
+
+def _fit_feedback(text: str, limit: int) -> str:
+    """Shrink feedback to about `limit` chars without splitting a code block in half.
+
+    The flat middle cut (_cut_middle) used to keep the head and drop whatever came after:
+    bme280-20261113-132204 (mac) lost the whole REFERENCE FORMULAS listing at every attempt
+    and the pc1050ti run got it cut off inside the humidity function, so the 4B model kept
+    writing invented formulas (signed overflow 968083 * 968083, 36738 * 1000000). Now,
+    until it fits: drop prose-only hint sections (last first), then shorten the raw test
+    output (its first lines are kept), then drop hint sections holding a code block (last
+    first). Each dropped title is named so the model knows something was left out, and
+    the closing request is always kept."""
+    if len(text) <= limit:
+        return text
+    body, _, tail = text.rstrip().rpartition("\n")
+    secs = _feedback_sections(body)
+    head, hints = secs[0], secs[1:]
+    dropped: list[str] = []
+
+    def size() -> int:
+        omit = len(FIT_OMIT) + sum(len(d) + 2 for d in dropped) if dropped else 0
+        return len(head) + sum(len(h) + 1 for h in hints) + omit + len(tail) + 2
+
+    def drop(fenced: bool) -> None:
+        for i in range(len(hints) - 1, -1, -1):
+            if size() <= limit:
+                return
+            if ("```" in hints[i]) == fenced:
+                dropped.insert(0, _SECTION_HEAD.match(hints[i]).group(0))
+                del hints[i]
+
+    drop(fenced=False)
+    if size() > limit and len(head) > _MIN_TEST_OUTPUT:
+        head = _keep_first_lines(head, max(_MIN_TEST_OUTPUT, len(head) - (size() - limit)))
+    drop(fenced=True)
+    parts = [head, *hints]
+    if dropped:
+        parts.append(FIT_OMIT.format(", ".join(dropped)))
+    body = "\n".join(parts)
+    if body.count("```") % 2:   # do not leave the closing request inside a code fence
+        body += "\n```"
+    out = body + "\n" + tail
+    return out if len(out) <= limit else _cut_middle(out, limit)
 
 
 def run_agent(component: str, cfg: Config, run_name: str | None = None,
