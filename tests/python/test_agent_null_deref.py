@@ -31,3 +31,13 @@ def test_non_null_segv_keeps_generic_text():
         "member access within null pointer", "load of misaligned address")
     out = _crash_report(dump, "bme280", CODE)
     assert "past the end of a buffer" in out and "NULL pointer" not in out
+
+
+def test_null_deref_shows_own_opening_lines_with_guard_inserted():
+    from regpilot.agent import _crash_report
+    out = _crash_report(NULL_OUT, "bme280", CODE)
+    sig = "int bme280_set_config(bme280_dev_t *dev, uint8_t osrs_t, uint8_t mode) {"
+    assert "Your first statement never tests dev" in out
+    assert f"now begins:\n  {sig}\n      if (mode > 3) return -3;\n" in out
+    assert (f"Change it to:\n  {sig}\n      if (dev == NULL) return BME280_E_PARAM;\n"
+            "      if (mode > 3) return -3;\n") in out

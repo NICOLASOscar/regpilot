@@ -1316,9 +1316,27 @@ def _null_deref_hint(func: str, line: str, code: str, component: str) -> str:
         cond = " || ".join(f"{p} == NULL" for p in ptrs)
         msg += (f"Make the FIRST statement of {func}(): if ({cond}) return {ret}; "
                 "-- before any other use of those pointers.\n")
+        msg += _null_guard_edit(func, body, ptrs, f"if ({cond}) return {ret};")
     else:
         msg += f"Check every pointer argument for NULL at the top of {func}() and return {ret}.\n"
     return msg
+
+
+def _null_guard_edit(func: str, body: str, ptrs: list[str], guard: str) -> str:
+    """qwen3:4b kept a range check on the scalar arguments as the first statement, believed
+    that was the requested check, and resent the NULL crash twice (pc1050ti bme280
+    20261113-040304 attempts 6 and 8). Quote the model's own opening lines and show them with
+    the guard inserted, naming the pointers its current first statement never tests."""
+    brace = body.find("{")
+    lines = [ln for ln in body[brace + 1:].splitlines() if ln.strip()] if brace >= 0 else []
+    if not lines:
+        return ""
+    sig, first = " ".join(body[:brace].split()), lines[0].strip()
+    missing = [p for p in ptrs if not re.search(rf"\b{p}\b", first)]
+    why = (f"Your first statement never tests {', '.join(missing)}, so the NULL pointer reaches "
+           "the code below it.\n" if missing else "")
+    return (f"{why}Your {func}() now begins:\n  {sig} {{\n      {first}\n"
+            f"Change it to:\n  {sig} {{\n      {guard}\n      {first}\n")
 
 
 def _crash_report(out: str, component: str, code: str = "") -> str:
