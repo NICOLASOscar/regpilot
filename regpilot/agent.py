@@ -2475,9 +2475,39 @@ def _prompt_chars(messages: list[dict]) -> int:
                for m in messages)
 
 
+def _is_stub(m: dict) -> bool:
+    """True for a message whose content was elided or superseded (nothing left to read)."""
+    return (m.get("content") or "").startswith(("[elided", "[previous version", "[truncated answer"))
+
+
+def _drop_stubs(messages: list[dict]) -> None:
+    """Remove, in place, the dead history after the task message: elided feedback,
+    superseded/elided answers, and tool calls whose results are all elided (the call goes
+    with its results). Live excerpts, the latest driver and its feedback are kept.
+
+    Each stub is short, but a late attempt carries dozens of them: mac
+    bme280-20261114-102212 had ~20 elided tool calls (their query text included) and 6
+    elided attempts before its attempt-7 driver, about 4k of a 16k-char budget. The feedback
+    of every attempt from 3 to 7 was therefore shrunk by _fit_feedback (5.1k -> 0.7k chars
+    at attempt 7) and lost its REFERENCE FORMULAS listing each time, so the model resent
+    invented compensation formulas until the last attempt (temperature -3827, want 2039,
+    from attempt 3 to 8)."""
+    old, keep, i = messages[2:], [], 0
+    while i < len(old):
+        j = i + 1
+        if old[i].get("tool_calls"):
+            while j < len(old) and old[j]["role"] == "tool":
+                j += 1
+        if not all(_is_stub(m) for m in old[i + 1:j] or old[i:j]):
+            keep += old[i:j]
+        i = j
+    messages[2:] = keep
+
+
 def _fit_context(messages: list[dict], max_chars: int, compact, level: int) -> int:
     """Trim the history until it fits max_chars, least useful content first: harness
-    feedback and model replies older than the latest driver, then the task message
+    feedback and model replies older than the latest driver, then the stubs left by earlier
+    elisions (_drop_stubs), then the task message
     compacted one level at a time (compact(level) -> text, current level `level`, max 2),
     then datasheet excerpts oldest first, and as a last resort the prose around the latest
     driver's code and the middle of its feedback. The task message itself and the latest
@@ -2492,6 +2522,8 @@ def _fit_context(messages: list[dict], max_chars: int, compact, level: int) -> i
             m["content"] = "[elided: older harness feedback]"
         elif m["role"] == "assistant" and len(m["content"]) > 200:   # e.g. an unfenced driver
             m["content"] = "[elided: older answer]"
+    if not fits():
+        _drop_stubs(messages)
     while level < 2 and not fits():
         level += 1
         messages[1]["content"] = compact(level)
@@ -2502,6 +2534,11 @@ def _fit_context(messages: list[dict], max_chars: int, compact, level: int) -> i
             m["content"] = "[elided: older datasheet excerpt, re-query if needed]"
     if fits() or not code_idx:
         return level
+    _drop_stubs(messages)   # the excerpts elided just above
+    if fits():
+        return level
+    code_idx = [i for i, m in enumerate(messages)
+                if m["role"] == "assistant" and CODE_BLOCK.search(m.get("content") or "")]
     # Last resort: the latest driver and its feedback alone overflow the budget
     # (bme280-20261113-091843: rolled-back code + a regression note quoting the best run's
     # output and hints reached 23k chars; the server then refused the request or cut the
