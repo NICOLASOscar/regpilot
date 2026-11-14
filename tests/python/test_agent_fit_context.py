@@ -94,3 +94,49 @@ def test_feedback_cut_keeps_flagged_wrong_line_hint_last():
     assert "REFERENCE FORMULAS" in omitted and "ONE-BYTE READS" in omitted
     assert out.endswith("resend the COMPLETE fixed driver in one ```c block.")
     assert out.count("\n```") % 2 == 0
+
+
+def test_byte_register_map_survives_the_feedback_cut():
+    """The per-field map names wrong driver statements, so it is flagged like RAW DATA BYTES:
+    bme280-20261113-232148 (mac) attempts 3 and 7 would have lost it as plain prose."""
+    from regpilot.agent import WRONG_MARK, _fit_feedback, _index_map_hints
+    rows = [("0x88 / 0x89", "dig_T1", "[7:0] / [15:8]", "unsigned short")]
+    code = ("int f(dev_t *dev) {\n  uint8_t buf[2];\n  hal_i2c_read(dev->addr, 0x88, buf, 2);\n"
+            "  dev->calib.dig_T1 = (buf[0] << 8) | buf[1];\n  return 0;\n}\n")
+    hint = _index_map_hints(code, rows, "")
+    assert WRONG_MARK in hint.splitlines()[0]
+    out = _fit_feedback(_hinted_feedback().replace("REQUIRED BEHAVIOUR", hint + "REQUIRED BEHAVIOUR"), 1800)
+    kept, _, omitted = out.partition("[omitted")
+    assert "Write: dig_T1 = (uint16_t)((buf[1] << 8) | buf[0]);" in kept
+    assert "YOUR BYTE" not in omitted and "REFERENCE FORMULAS" in omitted
+
+
+def test_feedback_cut_keeps_a_verdict_for_every_failing_test():
+    """mac bme280-20261114-030946: the shortened test output stopped after the first failing
+    test at every finished attempt, so the model never saw the checks of the later tests."""
+    from regpilot.agent import _fit_feedback
+    out_txt = ("[PASS] init_ok\n"
+               + "".join(f"  FAIL test_words:{k}: word {k}: got 1 want 2\n" for k in range(30))
+               + "[FAIL] words\n"
+               "  FAIL test_config_order:108: A must be written BEFORE B\n"
+               "  FAIL test_config_order:110: never became effective\n"
+               "[FAIL] config_order\n"
+               + "".join(f"  FAIL check_value:{k}: got 1, want 2\n" for k in range(30))
+               + "[FAIL] read_values\n"
+               "  FAIL test_read_burst:171: must be read in ONE burst read\n"
+               "[FAIL] read_burst\n"
+               "RESULT 1/5 tests passed (3/66 checks)\n"
+               + "x.c:9:1: runtime error: signed integer overflow\n" * 20)
+    fb = (f"Test harness output for attempt 2:\n```\n{out_txt}```\n"
+          "YOUR MAP (statements of your driver <- WRONG):\n" + "- a = b; <- WRONG\n" * 40
+          + "Find the cause in the datasheet if needed, then resend the COMPLETE fixed driver "
+          "in one ```c block.")
+    out = _fit_feedback(fb, 1800)
+    assert len(out) <= 1800
+    for line in ("FAIL test_words:0:", "[FAIL] words", "A must be written BEFORE B",
+                 "FAIL check_value:0:", "[FAIL] read_values", "must be read in ONE burst read",
+                 "RESULT 1/5 tests passed"):
+        assert line in out
+    assert "FAIL test_words:29:" not in out and "runtime error" not in out
+    assert FIT_CUT.strip() in out and out.count("\n```") % 2 == 0
+    assert "- a = b; <- WRONG" in out

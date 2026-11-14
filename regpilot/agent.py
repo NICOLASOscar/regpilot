@@ -1955,9 +1955,12 @@ def _reg_consts(code: str, component: str) -> dict[str, int]:
         r"^\s*#\s*define\s+(\w+)\s+\(?\s*(0x[0-9A-Fa-f]+|\d+)\s*\)?", text, re.M)}
 
 
-def _buffer_regs(body: str, consts: dict[str, int]) -> tuple[dict[str, dict[int, int]], dict[str, int]]:
+def _buffer_regs(body: str, consts: dict[str, int],
+                 reuse: bool = False) -> tuple[dict[str, dict[int, int]], dict[str, int]]:
     """For each buffer the bus reads in a function body fill: index -> register it holds, and
-    the buffer's filled size. Buffers filled from two different registers at one index are left out."""
+    the buffer's filled size. Buffers filled from two different registers at one index are
+    left out, unless `reuse`: then the reads apply in source order and a later one overwrites
+    the bytes it covers, as in C (pass the body up to the statement being explained)."""
     regs: dict[str, dict[int, int]] = {}
     sizes: dict[str, int] = {}
     clash = set()
@@ -1969,13 +1972,28 @@ def _buffer_regs(body: str, consts: dict[str, int]) -> tuple[dict[str, dict[int,
         off, n = int(off or 0), int(n or 1)
         slot = regs.setdefault(var, {})
         for k in range(n):
-            if off + k in slot and slot[off + k] != base + k:
+            if off + k in slot and slot[off + k] != base + k and not reuse:
                 clash.add(var)
             slot[off + k] = base + k
         sizes[var] = max(sizes.get(var, 0), off + n)
     for var in clash:
         regs.pop(var)
     return regs, sizes
+
+
+def _buffer_spans(var: str, slot: dict[int, int]) -> str:
+    """What a buffer holds, as register ranges: 'buf = 0x88..0xA1', or one indexed range per
+    read still visible in it when it was refilled ('buf[0..9] = 0x8E..0x97, buf[10..25] = ...')."""
+    runs: list[list[int]] = []   # [first index, last index]
+    for i in sorted(slot):
+        if runs and i == runs[-1][1] + 1 and slot[i] == slot[i - 1] + 1:
+            runs[-1][1] = i
+        else:
+            runs.append([i, i])
+    rng = lambda a, b, f: f.format(a) + ("" if a == b else ".." + f.format(b))
+    if len(runs) == 1:
+        return f"{var} = " + rng(slot[runs[0][0]], slot[runs[0][1]], "0x{:02X}")
+    return ", ".join(f"{var}[{rng(a, b, '{}')}] = " + rng(slot[a], slot[b], "0x{:02X}") for a, b in runs)
 
 
 _BUF_REF = re.compile(r"\b(\w+)\b(?:\s*\[\s*([^\[\]]+?)\s*\])?")
@@ -1996,17 +2014,24 @@ def _index_map_hints(code: str, rows: list, component: str) -> str:
     from the wrong bytes (pc1050ti bme280-20261113-103323 attempts 4-7: dig_H1 = buf1[24],
     which is register 0xA0, after reading 0x88..0xA1; attempts 1 and 8 indexed buf[26] of
     a 26-byte read for a field at 0xE1). For each table field the driver assembles from a
-    buffer its own bus reads filled, say which register every byte it uses really holds."""
+    buffer its own bus reads filled, say which register every byte it uses really holds.
+
+    The map follows the reads in source order: mac bme280-20261113-220058 refilled ONE buf
+    from 0x88 (26 B), 0x8E (10 B) and 0xE1 (7 B) and took dig_P6..P9 from buf[10..17] of the
+    10-byte read (attempts 3 and 7, its best ones); the reused buffer made the map vanish,
+    so the same MSB-first words and stale bytes came back until attempt 8."""
     consts = _reg_consts(code, component)
     want = {f: {int(a, 16) for a in re.findall(r"0x([0-9A-Fa-f]{2})", a0)} for a0, f, _, _ in rows}
     layout = {f: (a0, bits, t) for a0, f, bits, t in rows}
     notes = []
     for body in _func_defs(code).values():
-        regs, sizes = _buffer_regs(body, consts)
         for m in _FIELD_SET.finditer(body):
             field, rhs = m.groups()
             if field not in want:
                 continue
+            # the buffers as they are AT this statement: one buffer refilled by several reads
+            # used to be skipped as ambiguous, which silenced the whole map
+            regs, sizes = _buffer_regs(body[:m.start()], consts, reuse=True)
             used = [(v, _const_index(i)) for v, i in _BUF_REF.findall(rhs) if v in regs]
             if not used or None in (i for _, i in used):
                 continue
@@ -2022,25 +2047,39 @@ def _index_map_hints(code: str, rows: list, component: str) -> str:
                 ref = f"{v}[{i}]" if sizes[v] > 1 or i else v
                 parts.append(f"{ref} = register 0x{r:02X}" if r is not None else
                              f"{ref} = nothing (never read into)")
-            spans = ", ".join(f"{v} = 0x{lo:02X}" + (f"..0x{hi:02X}" if hi > lo else "")
-                              for v in dict.fromkeys(v for v, _ in used)
-                              for lo, hi in [(min(regs[v].values()), max(regs[v].values()))])
+            spans = ", ".join(_buffer_spans(v, regs[v]) for v in dict.fromkeys(v for v, _ in used))
             # Where the table's registers really are: "The table puts dig_H1 at 0xA1" alone
             # left qwen3:4b guessing the index for 5 attempts (pc1050ti bme280-20261113-174734:
             # buf2[0], then buf1[0x8A - 0x88], while its own buf1 read covered 0xA1 at [25]).
-            home = []
+            home, held = [], {}   # held: register -> the driver's own name for its byte
             for a in sorted(want[field]):
                 at = sorted(((v != used[0][0], v, k) for v, ks in regs.items()
                              for k, r in ks.items() if r == a))
+                if at:
+                    _, v, k = at[0]
+                    held[a] = f"{v}[{k}]" if sizes[v] > 1 or k else v
                 home.append(f"0x{a:02X} = {at[0][1]}[{at[0][2]}]" if at else
                             f"0x{a:02X} = not fetched by any of your reads (extend or add a read)")
+            # The bytes alone were not enough either: told "0x8E = buf1[6], 0x8F = buf1[7]", mac
+            # bme280-20261114-022351 wrote dig_P1..P9 = (buf1[6] << 8) | buf1[5] (attempts 5-6),
+            # then (buf1[6] << 8) | buf1[7] (attempts 7-8): right bytes at last, MSB-first, and
+            # the rewrite of _bit_order_note only came after attempt 7 ("dig_P1..P9 mismatch"
+            # from attempt 2 to the end). Give that expression now, from the same table row.
+            lay = _layout_parts(layout[field])
+            fix = (f" Write: {field} = {_field_expr(lay, layout[field][2], held)};"
+                   if lay and {r for r, *_ in lay} == set(held) else "")
             notes.append(f"- {field} = {' '.join(rhs.split())[:90]}; uses {'; '.join(parts)} "
                          f"(your reads: {spans}). The table puts {field} at "
                          + " / ".join(f"0x{a:02X}" for a in sorted(want[field]))
-                         + f"; in your buffers: {', '.join(home)}.")
+                         + f"; in your buffers: {', '.join(home)}.{fix}")
     if not notes:
         return ""
-    return ("YOUR BYTE -> REGISTER MAP (from your own read calls; buf[k] holds register start + k):\n"
+    # WRONG_MARK: every line names a wrong statement of the driver, so _fit_feedback drops this
+    # section last. Unmarked it went first as plain prose: replayed on mac
+    # bme280-20261113-232148 attempts 3 and 7 (11k chars of feedback for a 6.7k budget), the
+    # map was omitted both times and the model never saw which bytes its words were built from.
+    return ("YOUR BYTE -> REGISTER MAP (from your own read calls; buf[k] holds register start + k). "
+            f"Each statement below is in your driver {WRONG_MARK}:\n"
             + "\n".join(dict.fromkeys(notes[:12]))
             + "\nFix each listed field so it uses exactly the bytes of the table's registers.\n")
 
@@ -2143,47 +2182,36 @@ _C_TYPES = {"signed short": "int16_t", "unsigned short": "uint16_t",
             "signed char": "int8_t", "unsigned char": "uint8_t"}
 
 
-def _bit_order_note(field: str, rhs: str, regs: dict[str, dict[int, int]],
-                    layout: tuple[str, str, str]) -> str:
-    """The right registers, combined with the wrong shifts. qwen3:4b kept writing
-    (buf[0] << 8) | buf[1] for LSB-first words (pc1050ti bme280-20261113-112436 attempts 6-8)
-    and (h4_h << 8) | h4_l for a 12-bit nibble field (mac, same night), although the generic
-    BYTE ORDER line and 'word = buf[i] | (buf[i+1] << 8)' were in every feedback. Compare
-    the shift the driver applies to each byte with the one the table's bit ranges imply
-    ('0x89 [15:8]' -> << 8, '0xE5[7:4] [3:0]' -> >> 4 & 0x0F) and spell out the expression
-    in the driver's own variable names."""
-    addr_col, bits_col, ctype = layout
-    if "*" in rhs:
-        return ""
-    parts = []   # (register, reg_lo, reg_width, field_lo)
+def _bit_span(mask: int) -> str:
+    """The bits a byte mask keeps, as the datasheet writes them: 0x0F -> 'bits [3:0]'."""
+    if not mask:
+        return "no bit"
+    hi, lo = mask.bit_length() - 1, (mask & -mask).bit_length() - 1
+    return f"bits [{hi}:{lo}]" if mask == (1 << hi + 1) - (1 << lo) else f"the bits of mask 0x{mask:02X}"
+
+
+def _layout_parts(layout: tuple[str, str, str]) -> list[tuple[int, int, int, int]]:
+    """A layout row as (register, lowest register bit, width, lowest field bit) per register:
+    '0xE5[7:4] / 0xE6', '[3:0] / [11:4]' -> [(0xE5, 4, 4, 0), (0xE6, 0, 8, 4)]; [] if unparsed."""
+    addr_col, bits_col, _ = layout
+    parts = []
     bits = [re.search(r"\[(\d+):(\d+)\]", b) for b in bits_col.split("/")]
     for k, a in enumerate(addr_col.split("/")):
         m = re.search(r"0x([0-9A-Fa-f]{2})(?:\[(\d):(\d)\])?", a)
         if not m:
-            return ""
+            return []
         rhi, rlo = (int(m.group(2)), int(m.group(3))) if m.group(2) else (7, 0)
         b = bits[k] if k < len(bits) else None
         parts.append((int(m.group(1), 16), rlo, rhi - rlo + 1, int(b.group(2)) if b else 0))
-    refs = {}
-    for m in _BUF_REF.finditer(rhs):
-        v, i = m.group(1), _const_index(m.group(2))
-        if v not in regs or i is None or regs[v].get(i) is None:
-            continue
-        reg = regs[v][i]
-        if reg in refs:
-            return ""   # same register used twice: not a plain combination
-        t = re.match(r"\s*(?:>>\s*(\d+))?\s*(?:&\s*(0[xX][0-9A-Fa-f]+|\d+))?\s*\)*\s*(?:<<\s*(\d+))?",
-                     rhs[m.end():])
-        shift = int(t.group(3) or 0) - int(t.group(1) or 0)
-        refs[reg] = (m.group(0).replace(" ", ""), shift, t.group(2) is not None or bool(t.group(1)))
-    if set(refs) != {r for r, *_ in parts}:
-        return ""
-    wrong, terms = False, []
+    return parts
+
+
+def _field_expr(parts: list[tuple[int, int, int, int]], ctype: str, refs: dict[int, str]) -> str:
+    """The C expression the layout row implies, given the driver's own name for the byte of
+    each register (refs: register -> 'buf[7]'), highest field bits first, cast to the row's type."""
+    terms = []
     for reg, rlo, width, flo in sorted(parts, key=lambda p: -p[3]):
-        ref, shift, masked = refs[reg]
-        need = flo - rlo
-        wrong |= shift != need or (width < 8 and not masked)
-        term = ref
+        term = refs[reg]
         if rlo:
             term = f"({term} >> {rlo})"
         if width < 8:
@@ -2195,11 +2223,66 @@ def _bit_order_note(field: str, rhs: str, regs: dict[str, dict[int, int]],
             else:
                 term = f"({term} << {flo})"
         terms.append(term)
+    return f"({_C_TYPES.get(ctype, ctype)})({' | '.join(terms)})"
+
+
+def _bit_order_note(field: str, rhs: str, regs: dict[str, dict[int, int]],
+                    layout: tuple[str, str, str]) -> str:
+    """The right registers, combined with the wrong shifts. qwen3:4b kept writing
+    (buf[0] << 8) | buf[1] for LSB-first words (pc1050ti bme280-20261113-112436 attempts 6-8)
+    and (h4_h << 8) | h4_l for a 12-bit nibble field (mac, same night), although the generic
+    BYTE ORDER line and 'word = buf[i] | (buf[i+1] << 8)' were in every feedback. Compare
+    the shift and mask the driver applies to each byte with the ones the table's bit ranges
+    imply ('0x89 [15:8]' -> << 8, '0xE5[7:4] [3:0]' -> >> 4 & 0x0F) and spell out the
+    expression in the driver's own variable names."""
+    addr_col, bits_col, ctype = layout
+    if "*" in rhs:
+        return ""
+    parts = _layout_parts(layout)
+    if not parts:
+        return ""
+    refs = {}
+    for m in _BUF_REF.finditer(rhs):
+        v, i = m.group(1), _const_index(m.group(2))
+        if v not in regs or i is None or regs[v].get(i) is None:
+            continue
+        reg = regs[v][i]
+        if reg in refs:
+            return ""   # same register used twice: not a plain combination
+        t = re.match(r"\s*(?:>>\s*(\d+))?\s*(?:&\s*(0[xX][0-9A-Fa-f]+|\d+))?\s*\)*\s*(?:<<\s*(\d+))?",
+                     rhs[m.end():])
+        down = int(t.group(1) or 0)
+        # the register bits this term keeps: '>> n' drops the low ones, '& mask' selects
+        kept = ((int(t.group(2), 0) if t.group(2) else 0xFF) << down) & 0xFF & (0xFF << down)
+        refs[reg] = (m.group(0).replace(" ", ""), int(t.group(3) or 0) - down, kept,
+                     f"& {t.group(2)}" if t.group(2) and not down else "")
+    if set(refs) != {r for r, *_ in parts}:
+        return ""
+    wrong, masks = False, []
+    for reg, rlo, width, flo in sorted(parts, key=lambda p: -p[3]):
+        ref, shift, kept, mask = refs[reg]
+        need = flo - rlo
+        # a mask keeping other bits than the table's is as wrong as a wrong shift: mac
+        # bme280-20261114-000349 wrote dig_H4 = ((buf2[3] & 0x0F) << 4) | (buf2[4] & 0x0F) from
+        # attempt 4 to 8 (0xE4 is a whole byte, [11:4]); the shifts matched, so no note came
+        # and its searches about that field brought nothing ("dig_H4: got 57 want 313" x5)
+        want = ((1 << width) - 1) << rlo
+        wrong |= shift != need or kept != want
+        if kept != want:
+            # Name the faulty mask itself. Flagged with the rewrite alone, mac
+            # bme280-20261114-013437 copied only the cast of 'Write: dig_H4 = ...' and kept its
+            # '& 0x0F' on 0xE4 from attempt 4 to 8 (its comment: "0xE4[3:0]"; "dig_H4: got 57
+            # want 313" x5): 'wrong bit positions' did not say which bits of which byte.
+            masks.append(f"{ref} is register 0x{reg:02X}: the field takes its bits "
+                         f"[{rlo + width - 1}:{rlo}]" + (" (the whole byte)" if width == 8 else "")
+                         + f", your code keeps {'only ' if kept & want == kept else ''}"
+                         + _bit_span(kept) + (f", so remove '{mask}'" if mask and width == 8 else ""))
     if not wrong:
         return ""
     return (f"- {field} = {' '.join(rhs.split())[:90]}: right registers, wrong bit positions "
             f"(table: {' '.join(addr_col.split())} = {' '.join(bits_col.split())}). "
-            f"Write: {field} = ({_C_TYPES.get(ctype, ctype)})({' | '.join(terms)});")
+            + "".join(m + ". " for m in masks) +
+            f"Write: {field} = {_field_expr(parts, ctype, {r: v[0] for r, v in refs.items()})};")
 
 
 _DS_INT_TYPE = re.compile(r"\b\w+_([SU])(8|16|32|64)_t\b")   # datasheet typedefs: BOSCH_S32_t, ..._U64_t
@@ -2476,18 +2559,52 @@ def _feedback_sections(text: str) -> list[str]:
     return sections
 
 
-def _keep_first_lines(text: str, limit: int) -> str:
-    """The first whole lines of text within about `limit` chars, then a cut marker; a code
-    fence left open is closed after the marker."""
-    keep, n, fenced = [], len(FIT_CUT) + 4, False
-    for line in text.split("\n"):
+_STATUS_LINE = re.compile(r"\[(?:PASS|FAIL|CRASH|HANG)\] |RESULT ")
+_CHECK_LINE = re.compile(r"\s*FAIL (\w+):\d+:")
+
+
+def _verdict_lines(lines: list[str]) -> set[int]:
+    """Indexes of the lines that say WHAT fails: the title, the fences, each test's status
+    line and the first failed check of each test function."""
+    keep, seen = {0}, set()
+    for i, line in enumerate(lines):
+        m = _CHECK_LINE.match(line)
+        if m and m.group(1) not in seen:
+            seen.add(m.group(1))
+            keep.add(i)
+        elif _STATUS_LINE.match(line) or line.lstrip().startswith("```"):
+            keep.add(i)
+    return keep
+
+
+def _digest_test_output(text: str, limit: int) -> str:
+    """Test output shortened to about `limit` chars: the verdict lines of EVERY test first
+    (_verdict_lines), then the remaining lines from the top while they fit; a marker stands
+    for each run of lines left out.
+
+    Keeping only the first lines hid every test after the first failing one: mac
+    bme280-20261114-030946 got 11k chars of feedback for a 6k budget at each finished
+    attempt (2, 3, 4, 8), its test output stopped after the calibration checks, and
+    'ctrl_hum must be written BEFORE ctrl_meas' (two swapped lines) and 'must be read in ONE
+    burst read' failed from attempt 2 to 8 without the model ever being shown them."""
+    lines = text.split("\n")
+    keep = _verdict_lines(lines)
+    n = sum(len(lines[i]) + 1 for i in keep) + len(FIT_CUT)
+    for i, line in enumerate(lines):
+        if i in keep:
+            continue
         if n + len(line) + 1 > limit:
             break
-        keep.append(line)
+        keep.add(i)
         n += len(line) + 1
-        if line.lstrip().startswith("```"):
-            fenced = not fenced
-    return "\n".join(keep) + FIT_CUT.rstrip("\n") + ("\n```" if fenced else "")
+    out, cut = [], False
+    for i, line in enumerate(lines):
+        if i in keep:
+            out.append(line)
+        elif i - 1 in keep:
+            out.append("  [...]" if cut else FIT_CUT.strip("\n"))
+            cut = True
+    return "\n".join(out)
 
 
 def _fit_feedback(text: str, limit: int) -> str:
@@ -2498,7 +2615,7 @@ def _fit_feedback(text: str, limit: int) -> str:
     and the pc1050ti run got it cut off inside the humidity function, so the 4B model kept
     writing invented formulas (signed overflow 968083 * 968083, 36738 * 1000000). Now,
     until it fits: drop prose-only hint sections (last first), then shorten the raw test
-    output (its first lines are kept), then drop hint sections holding a code block (last
+    output (_digest_test_output: every test's verdict is kept), then drop hint sections holding a code block (last
     first). Each dropped title is named so the model knows something was left out, and
     the closing request is always kept.
 
@@ -2532,7 +2649,7 @@ def _fit_feedback(text: str, limit: int) -> str:
 
     drop("prose")
     if size() > limit and len(head) > _MIN_TEST_OUTPUT:
-        head = _keep_first_lines(head, max(_MIN_TEST_OUTPUT, len(head) - (size() - limit)))
+        head = _digest_test_output(head, max(_MIN_TEST_OUTPUT, len(head) - (size() - limit)))
     drop("code")
     drop("flagged")
     parts = [head, *hints]
