@@ -69,6 +69,7 @@ GEN_RESERVE_TOKENS = 2000    # room for the answer: a full driver is ~1800 token
 # by an invented bme280_read_compensation -- even with the REFERENCE FORMULAS in view.
 MIN_CHARS_PER_TOKEN = 2.0
 ANSWER_GROWTH_TOKENS = 300   # a fixed driver is a little longer than the one it replaces
+FOCUS_MARGIN_CHARS = 200     # message framing not counted when sizing a one-function turn
 # LLM server watchdog (infrastructure, not model behaviour). The client used to wait
 # forever: one run sat 75 min on its first turn with an empty trace while the Ollama host
 # streamed ~0.1 tok/s (model partly offloaded, host swapping). Healthy hosts stream
@@ -375,20 +376,23 @@ def _resends(sig: str, prev_sig: str) -> bool:
     return bool(sig and prev_sig) and set(sig.split("\n")) <= set(prev_sig.split("\n"))
 
 
-def _focus_request(test_output: str, contract: dict[str, str], component: str) -> str:
-    """After a resend of identical code, ask for ONE function instead of the whole file.
+def _focus_request(test_output: str, contract: dict[str, str], component: str,
+                   name: str = "") -> str:
+    """Ask for ONE function instead of the whole file: `name` (short contract name), else
+    the first one whose test fails. First used after a resend of identical code:
     bme280-20261113-152009 (mac): attempt 5 crashed, the harness rolled back to attempt 4,
     and the 4B model then copied attempt 4 verbatim twice (stall abort at attempt 5 of 8):
     re-emitting a 190-line file it was just shown is easier for it than editing it.
     _restore_missing keeps the other functions, so a one-function answer is a full attempt."""
-    names = _failing_names(test_output, contract)
+    names = [name] if name else _failing_names(test_output, contract)
     if not names:
         return ""
     n = names[0]
     fails = [f"  {msg.strip()}" for t, _, msg in _CHECK_FAIL.findall(test_output)
              if t[5:] == n or t[5:].startswith(n + "_")][:4]
-    return (f"FOCUS: send ONLY the corrected definition of {component}_{n}() in one ```c block, "
-            "nothing else; the harness keeps your other functions unchanged. It must do: "
+    return (f"FOCUS: send ONLY the corrected definition of {component}_{n}() in one ```c block"
+            + (" (with any new helper function it calls)" if name else "") +
+            ", nothing else; the harness keeps your other functions unchanged. It must do: "
             f"{contract[n]}\n" + ("Its failing checks:\n" + "\n".join(fails) + "\n" if fails else ""))
 
 
@@ -2746,6 +2750,76 @@ def _fit_feedback(text: str, limit: int) -> str:
     return out if len(out) <= limit else _cut_middle(out, limit)
 
 
+def _focus_view(test_output: str, contract: dict[str, str]) -> tuple[str, str] | None:
+    """(short name of the first function whose test fails, the test output restricted to
+    it): every test's status line and the RESULT line are kept, the failed checks of the
+    other functions' tests and the sanitizer/compiler lines after RESULT are left out. A
+    test named after no function (calibration_words) goes with the function of the test
+    run just before it. A crashed/hung run is returned whole; None if nothing ran."""
+    def owner(test: str) -> str | None:
+        cands = [n for n in contract if test == n or test.startswith(n + "_")]
+        return max(cands, key=len) if cands else None
+
+    if not re.search(r"^RESULT ", test_output, re.M):
+        m = re.search(r"^\[(?:CRASH|HANG)\] (\w+)", test_output, re.M)
+        return (owner(m.group(1)), test_output) if m and owner(m.group(1)) else None
+    fn_of, last = {}, None
+    for _, t in _TEST_STATUS.findall(test_output):
+        fn_of[t] = last = owner(t) or last
+    target = next((fn_of[t] for st, t in _TEST_STATUS.findall(test_output)
+                   if st == "FAIL" and fn_of[t]), None)
+    if not target:
+        return None
+    out, checks = [], []
+    for line in test_output.split("\n"):
+        m = _TEST_STATUS.match(line)
+        if m:
+            out += checks * (fn_of[m.group(2)] == target) + [line]
+            checks = []
+        elif _CHECK_LINE.match(line):
+            checks.append(line)
+        else:
+            out.append(line)
+            if line.startswith("RESULT "):
+                break
+    return target, "\n".join(out)
+
+
+def _cap_bullets(text: str, keep: int = 2) -> str:
+    """text with every run of consecutive '- ' lines cut to its first `keep` lines; one
+    line stands for the others (they repeat the same finding for other statements)."""
+    more = "- [... and {} more lines like these: same error, same fix ...]"
+    out, run = [], 0
+    for line in text.split("\n") + [""]:
+        if line.startswith("- "):
+            run += 1
+            if run > keep:
+                continue
+        elif run > keep:
+            out.append(more.format(run - keep))
+        if not line.startswith("- "):
+            run = 0
+        out.append(line)
+    return "\n".join(out[:-1])
+
+
+def _focus_feedback(head: str, hints: list[str], closing: str, limit: int) -> str:
+    """Feedback of a one-function turn within `limit` chars: head (test output), then each
+    hint section in pipeline order while it fits, whole or with its bullet lists capped
+    (_cap_bullets); a section that does not fit either way is named as omitted."""
+    size, kept, omitted = len(head) + len(closing), [], []
+    for h in hints:
+        fit = next((c for c in (h, _cap_bullets(h)) if size + len(c) <= limit), None)
+        if fit is None:
+            omitted.append(m.group(0) if (m := _SECTION_HEAD.match(h)) else h[:30])
+            size += len(omitted[-1]) + 2
+        else:
+            kept.append(fit)
+            size += len(fit)
+    return (head + "".join(kept)
+            + (FIT_OMIT.format(", ".join(omitted)) + "\n" if omitted else "") + closing)
+
+
 def run_agent(component: str, cfg: Config, run_name: str | None = None,
               verbose: bool = True) -> RunResult:
     # Unique per run: host tag + timestamp, and never reuse an existing dir (two
@@ -2801,6 +2875,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     passed: dict[str, tuple[int, str, str]] = {}   # test -> (attempt, fn, its passing code)
     guard_rounds = 0
     sent_chars = sent_tokens = answer_tokens = 0   # measured inputs of _prompt_budget
+    focus_tokens = 0   # answer size expected from a one-function turn (0: whole file)
     api = _header_protos(ROOT / f"specs/{component}.h")
 
     while res.turns < max_turns and res.attempts < cfg.max_iterations:
@@ -2813,7 +2888,8 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 "Research budget used. Do not call tools. Write the COMPLETE driver now, "
                 "in one ```c block, using what you found."})
         task_level = _fit_context(
-            messages, _prompt_budget(cfg.num_ctx, sent_chars, sent_tokens, answer_tokens),
+            messages, _prompt_budget(cfg.num_ctx, sent_chars, sent_tokens,
+                                     focus_tokens or answer_tokens),
             lambda lv: _task_prompt(component, header, hal, contract, lv), task_level)
         sent_chars = _prompt_chars(messages)
         content, calls, last, looped = "", [], None, False
@@ -3003,7 +3079,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             out = _clip(head + "\nNOTE: the harness changed the return/parameter types of "
                    + ", ".join(retyped) + " to the exact header prototypes (your parameter names "
                    "kept). Copy the header prototypes exactly.\n" + rest, MAX_FEEDBACK_CHARS)
-        prev_out, focused = out, False
+        prev_out, focused, focus_tokens = out, False, 0
         res.tests = _result_line(out)
         _record_passes(out, prev_code, res.attempts, contract, component, passed)
         log(turn=res.turns, kind="test", attempt=res.attempts, ok=ok, output=out)
@@ -3021,32 +3097,58 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             res.tool_calls["rollbacks"] = res.tool_calls.get("rollbacks", 0) + 1
             entry["content"] = f"```c\n{best_code.rstrip()}\n```"
             prev_sig, prev_code, prev_out = _submission_sig(best_code), best_code, best_out
-            feedback = _regression_note(res.attempts, out, best_att, best_out)
+            head = lambda shown, bad=out: _regression_note(res.attempts, bad, best_att, shown)
             out = best_out
             compile_streak = 0
         else:
             if not best or score >= best[0]:
                 best = (score, res.attempts, prev_code, out)
-            feedback = f"Test harness output for attempt {res.attempts}:\n```\n{out}\n```\n"
+            head = lambda shown: f"Test harness output for attempt {res.attempts}:\n```\n{shown}\n```\n"
         streaks = _fail_streaks(out, streaks)
-        messages.append({"role": "user", "content":
-            feedback
-            + _lost_pass_hints(out, prev_code, passed)
-            + _bounds_hints(out, prev_code)
-            + _short_read_hints(out, prev_code, component, header)
-            + _byteswap_hints(out)
-            + _register_coverage_hints(out, prev_code, header)
-            + _raw_data_hints(out, prev_code, component, cfg)
-            + _layout_hints(out, prev_code, component, cfg)
-            + _formula_hints(out, component, cfg, header)
-            + _offset_hints(out, prev_code, contract, component)
-            + _failing_contract(out, contract, component)
-            + _contract_reg_hints(out, prev_code, header, contract, component)
-            + _fail_const_hints(out, prev_code, header, contract, component)
-            + _store_hints(out, prev_code, header, contract, component)
-            + _persistent_fails(out, streaks, contract, component) +
-            "Find the cause in the datasheet if needed, then resend the COMPLETE fixed driver "
-            "in one ```c block."})
+
+        def hints(o: str, whole: bool = True) -> list[str]:
+            # whole=False: o is one function's view (_focus_view), which already lists its
+            # failed checks; its contract is in the FOCUS request
+            return [h for h in (
+                _lost_pass_hints(o, prev_code, passed),
+                _bounds_hints(o, prev_code),
+                _short_read_hints(o, prev_code, component, header),
+                _byteswap_hints(o),
+                _register_coverage_hints(o, prev_code, header),
+                _raw_data_hints(o, prev_code, component, cfg),
+                _layout_hints(o, prev_code, component, cfg),
+                _formula_hints(o, component, cfg, header),
+                _offset_hints(o, prev_code, contract, component),
+                _failing_contract(o, contract, component) if whole else "",
+                _contract_reg_hints(o, prev_code, header, contract, component),
+                _fail_const_hints(o, prev_code, header, contract, component),
+                _store_hints(o, prev_code, header, contract, component),
+                _persistent_fails(o, streaks, contract, component) if whole else "") if h]
+
+        feedback = (head(out) + "".join(hints(out)) +
+                    "Find the cause in the datasheet if needed, then resend the COMPLETE fixed "
+                    "driver in one ```c block.")
+        # Room left for feedback next to the system and task messages and the driver. When
+        # the feedback does not fit beside a whole-file answer, _fit_context cuts it down to
+        # the test verdicts (bme280-20261114-221815: 12.8k chars of feedback for 0.7k of room
+        # at attempts 4, 6, 7 and 8 -> every hint dropped, the same 4/8 driver resent four
+        # times). Ask for ONE function instead (_focus_view): its answer is shorter, so its
+        # checks and hints fit; no datasheet excerpt would, so tools are off for that turn.
+        fixed = (len(SYSTEM) + len(_task_prompt(component, header, hal, contract, 2))
+                 + len(f"```c\n{prev_code}```") + FOCUS_MARGIN_CHARS)
+        room = lambda tokens: _prompt_budget(cfg.num_ctx, sent_chars, sent_tokens, tokens) - fixed
+        view = _focus_view(out, contract) if len(feedback) > room(answer_tokens) else None
+        target = _func_defs(prev_code).get(f"{component}_{view[0]}") if view else None
+        if target:
+            ask = _focus_request(view[1], contract, component, view[0])
+            tokens = int(len(target) / MIN_CHARS_PER_TOKEN)
+            if len(head(view[1])) + len(ask) <= room(tokens):   # else even this cannot fit
+                feedback = _focus_feedback(head(view[1]), hints(view[1], False), ask, room(tokens))
+                entry["content"] = f"```c\n{prev_code.rstrip()}\n```"
+                focused, focus_tokens, budget = True, tokens, 0
+                res.tool_calls["focus_turns"] = res.tool_calls.get("focus_turns", 0) + 1
+                say(f"   feedback too long for a whole-file turn -> asking for {component}_{view[0]} only")
+        messages.append({"role": "user", "content": feedback})
 
     res.seconds = round(time.perf_counter() - t0, 1)
     res.llm_seconds = round(res.llm_seconds, 1)
