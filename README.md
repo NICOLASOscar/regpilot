@@ -2,28 +2,87 @@
 
 > Le copilote local qui lit les registres à ta place : une datasheet en entrée, un driver C qui compile et passe ses tests en sortie, avec les pages citées. 100 % local, aucune API cloud.
 
-🚧 En développement pour l'ASUS Agent Computer Challenge (catégorie Developer).
+Projet pour l'ASUS Agent Computer Challenge (catégorie Developer).
 
-## Installation (cible)
+<!-- TODO : GIF de démo (run SX1272 en accéléré) -->
+
+## Pourquoi
+
+Écrire un driver, c'est passer des heures dans une datasheet de 130 pages à chercher des adresses de registres, des masques de bits et des formules de conversion. En entreprise, ce firmware est souvent confidentiel : pas question de l'envoyer à une API cloud. RegPilot fait tourner tout l'agent sur la machine du développeur.
+
+## Fonctionnement
+
+```
+datasheets (PDF) ──► 1. INGESTION  PyMuPDF → chunks + n° de page → embeddings (Ollama) → ChromaDB
+demande ─────────► 2. AGENT      LLM local (Ollama), appel d'outils natif, boucle écrite à la main
+                      outils : search_datasheet · read_page · write_file · compile (gcc) · run_tests · finish
+                      erreurs de compilation / tests ──► retour au LLM ──► correction (N tentatives max)
+                   3. SORTIE     .c / .h + rapport (pages citées, tests, tentatives)
+```
+
+Les tests C sont écrits à la main, jamais par l'agent. Ils tournent contre un mock qui simule la carte des registres du composant (valeurs de reset de la datasheet, journal des écritures SPI/I²C) et sont compilés avec `-fsanitize=address,undefined`. Détails : [docs/architecture.md](docs/architecture.md).
+
+## Résultats
+
+| Composant | Bus | Meilleur résultat | Modèle | Machine |
+|---|---|---|---|---|
+| Semtech SX1272 (LoRa) | SPI | ✅ **14/14 tests (90/90 vérifications)**, 7 tentatives, 38 min | Qwen3 4B Q4_K_M | MacBook Air M2 8 Go |
+| Bosch BME280 (capteur) | I²C | 5/8 tests (28/43 vérifications) | Qwen3 4B Q4_K_M | M2 8 Go / GTX 1050 Ti 4 Go |
+
+Ces résultats viennent de la branche `autoloop`. Une boucle d'amélioration y relance l'agent et corrige la boucle agent ou le harnais après chaque série d'échecs, sans changer le modèle. Le run SX1272 réussi a été lancé au commit `a3ed24e`, après 43 runs en échec. C'est un premier succès, pas encore un taux de réussite.
+
+### Étude matérielle
+
+Débit de génération de Qwen3 (Q4_K_M, Ollama), mesuré par `bench/speed.py` :
+
+| Machine | Qwen3 4B | Qwen3 8B | Qwen3 14B |
+|---|---|---|---|
+| GTX 1050 Ti 4 Go | 4–11 tok/s (VRAM partielle) | — | — |
+| MacBook Air M2 8 Go | 19–27 tok/s | — | — |
+| RTX 5080 16 Go (louée) | 171–197 tok/s | ~96 tok/s | ~80 tok/s |
+
+Sur la RTX 5080, les trois modèles tiennent entièrement en VRAM. Une campagne de 18 runs (4B/8B/14B × 2 composants × 3) lancée avec une version plus ancienne de la boucle agent n'a produit aucun driver complet : la limite venait de la boucle, pas du matériel. Rapport complet : [docs/hardware-study.pdf](docs/hardware-study.pdf) (source `docs/hardware-study.tex`, compilable avec `tectonic`).
+
+## Installation
+
+Prérequis : Python ≥ 3.10, gcc, [Ollama](https://ollama.com).
 
 ```bash
 pip install -e .
-ollama pull qwen3:4b && ollama pull nomic-embed-text
-regpilot demo
+ollama pull qwen3:4b-instruct-2507-q4_K_M && ollama pull nomic-embed-text
+cp config.example.yaml config.yaml   # modèle, hôte Ollama, num_ctx, tentatives
 ```
+
+Les datasheets ne sont pas versionnées (copyright). Téléchargez-les et placez-les dans `datasheets/` (voir [datasheets/README.md](datasheets/README.md) pour les versions et les SHA-256).
+
+## Utilisation
+
+```bash
+regpilot ingest                       # indexe les datasheets
+regpilot search sx1272 "RegFrf"       # recherche dans la datasheet (pages citées)
+regpilot page sx1272 85               # affiche une page
+regpilot generate sx1272              # agent : driver → compilation → tests → correction
+regpilot generate bme280 --model qwen3:8b --iterations 12
+```
+
+Le driver, les journaux et le rapport du run sont écrits dans `workspace/`.
 
 ## Structure
 
-- `regpilot/` : agent, outils, ingestion, RAG, compilation
+- `regpilot/` : agent, outils, ingestion, RAG, CLI
+- `specs/` : en-têtes `.h` imposés au driver (API à implémenter)
 - `hal/` : HAL minimale + mocks SX1272 / BME280
-- `tests/` : tests C écrits à la main (jamais par l'agent)
-- `bench/` : tâches et résultats de benchmark
-- `docs/` : architecture, plan
+- `tests/` : tests C écrits à la main
+- `bench/` : mesures de débit, évaluation du RAG, résultats (`bench/results/`)
+- `docs/` : architecture, étude matérielle
+
+## Limites connues
+
+- Un seul run SX1272 réussi pour l'instant : le taux de réussite reste à mesurer.
+- BME280 non résolu : les formules de compensation (entiers signés 32/64 bits) restent le point dur.
+- Deux composants seulement, testés contre des mocks, pas encore sur carte réelle.
+- Un run complet prend 30 à 40 min sur un M2 8 Go avec le modèle 4B.
 
 ## Licence
 
 MIT
-
-## Étude matérielle
-
-Voir [docs/hardware-study.pdf](docs/hardware-study.pdf) (source LaTeX : `docs/hardware-study.tex`, compilable avec `tectonic`).

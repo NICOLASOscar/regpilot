@@ -23,8 +23,9 @@
 \title{RegPilot~: un agent local datasheet $\rightarrow$ driver C testé\\[0.3em]
 \large Étude d'adéquation au matériel (version de travail)}
 \author{Oscar Nicolas}
-\date{Version du 8 novembre 2026, résultats préliminaires}
+\date{Version du 13 novembre 2026}
 
+\input{data/full_runs_macros.tex}
 \begin{document}
 \maketitle
 
@@ -32,12 +33,15 @@
 RegPilot est un agent d'IA entièrement local qui lit la datasheet d'un composant électronique,
 écrit un driver C, le compile et le teste contre un modèle simulé du composant, puis se corrige
 jusqu'à ce que les tests passent. Ce document décrit le système, le protocole de l'étude matérielle
-(MacBook Air M2 8~Go, NVIDIA GTX~1050~Ti 4~Go, GPU loué de 16~Go servant de proxy à une RTX~5080) et
-les premières mesures, obtenues avec Qwen3~4B sur la GTX~1050~Ti et sur le MacBook Air M2. Ces mesures montrent déjà où se situe la
-limite d'un petit GPU : le modèle ne tient qu'en partie en VRAM, la génération plafonne à
-\SIrange{4}{11}{tok/s}, et le modèle 4B n'a pas encore produit un driver complet. Sur le M2, le même modèle
-tient entièrement en mémoire GPU et génère à \SIrange{19}{27}{tok/s}.
-Les sections marquées \todo{\ldots} seront complétées pendant la campagne de mesures.
+(MacBook Air M2 8~Go, NVIDIA GTX~1050~Ti 4~Go, et une RTX~5080 16~Go réelle louée sur RunPod Community Cloud) et
+les mesures obtenues. Avec le même modèle (Qwen3~4B), la génération atteint \SIrange{19}{27}{tok/s} sur le M2,
+\SIrange{4}{11}{tok/s} sur la GTX~1050~Ti, où le modèle ne tient qu'en partie en VRAM, et \SIrange{171}{197}{tok/s}
+sur la RTX~5080. Les modèles Qwen3~4B, 8B et 14B tiennent à 100\,\% dans les 16~Go de la RTX~5080, et le 14B génère à
+\SI{80}{tok/s} environ. Sur les \runsdone~runs complets de l'agent sur la RTX~5080 (3~modèles, 2~composants, 3~répétitions), aucun ne produit
+un driver qui passe tous les tests, et deux seulement compilent (section~\ref{sec:full_runs}) : la limite observée est la qualité du code généré, pas le matériel.
+Ces runs utilisent une version figée de la boucle agent. Avec une version plus récente de la boucle (33~commits plus loin), Qwen3~4B sur le M2 8~Go
+produit un driver SX1272 qui passe 14 tests sur 14 (90/90 vérifications), et les drivers BME280 atteignent 5 tests sur 8 (section~\ref{sec:harness}).
+Les points non mesurés sont signalés comme tels.
 \textbf{Aucun chiffre de ce document n'est estimé ou extrapolé} : tous viennent des traces
 d'exécution versionnées.
 \end{abstract}
@@ -114,16 +118,16 @@ aucun faux positif n'a été observé sur les patterns de la datasheet BME280.
 
 \subsection{Plateformes}
 \begin{table}[h]\centering\small
-\begin{tabular}{@{}lll@{}}
+\begin{tabular}{@{}p{0.42\linewidth}p{0.28\linewidth}p{0.2\linewidth}@{}}
 \toprule
 Plateforme & Mémoire pour le modèle & Rôle \\
 \midrule
 MacBook Air M2, 8~Go unifiés & $\approx$4 à 5~Go (partagés avec l'OS) & machine de dev \\
 PC Ryzen~5 5600G + GTX~1050~Ti & 4~Go VRAM + débordement CPU & GPU d'entrée de gamme \\
-GPU loué 16~Go (RTX~4080/5080) & 16~Go de VRAM & proxy de la RTX~5080 \\
+RTX~5080 réelle (Blackwell), 16~Go, louée sur RunPod Community Cloud & 16~Go de VRAM & GPU cible de l'étude \\
 \bottomrule
 \end{tabular}
-\caption{Plateformes comparées. Le PC GTX~1050~Ti a 15,4~Go de RAM et tourne sous Windows~11 avec Ollama~0.40.15.}
+\caption{Plateformes comparées. Le PC GTX~1050~Ti a 15,4~Go de RAM et tourne sous Windows~11 avec Ollama~0.40.15. La RTX~5080 est une carte réelle (CUDA~13.0, Ollama~0.40.15, même version que sur le M2 et la 1050~Ti), louée à l'heure dans un datacenter~; elle n'est pas installée dans un PC ASUS (section~\ref{sec:limites}).}
 \end{table}
 
 \subsection{Protocole}
@@ -167,7 +171,7 @@ l'exécution~2). Plus le contexte grandit, plus la génération ralentit (figure
 
 \begin{figure}[h]\centering
 \begin{tikzpicture}
-\begin{axis}[width=0.8\linewidth,height=5.5cm,xlabel={Taille du contexte (tokens)},ylabel={Génération (tok/s)},
+\begin{axis}[width=0.8\linewidth,height=6cm,xlabel={Taille du contexte (tokens)},ylabel={Génération (tok/s)},
   legend pos=north east,grid=major,grid style={gray!25}]
 \addplot[only marks,mark=*,blue] table[x=prompt_tokens,y=gen_tps,col sep=comma]{data/run1_turns.csv};
 \addplot[only marks,mark=triangle*,red] table[x=prompt_tokens,y=gen_tps,col sep=comma]{data/run2_turns.csv};
@@ -231,14 +235,14 @@ Sur la GTX~1050~Ti, Ollama place \textbf{22~couches sur 37} sur le GPU ($\approx
 \begin{table}[h]\centering\small
 \begin{tabular}{@{}rrrrrrr@{}}
 \toprule
-& \multicolumn{3}{c}{MacBook Air M2 8~Go} & \multicolumn{3}{c}{GTX~1050~Ti 4~Go} \\\\
+& \multicolumn{3}{c}{MacBook Air M2 8~Go} & \multicolumn{3}{c}{GTX~1050~Ti 4~Go} \\
 \cmidrule(lr){2-4} \cmidrule(lr){5-7}
-Contexte & Prompt & Génération & 1er token & Prompt & Génération & 1er token \\\\
-(tokens) & (tok/s) & (tok/s) & (s) & (tok/s) & (tok/s) & (s) \\\\
+Contexte & Prompt & Génération & 1er token & Prompt & Génération & 1er token \\
+(tokens) & (tok/s) & (tok/s) & (s) & (tok/s) & (tok/s) & (s) \\
 \midrule
-656  & 238.3 & 26.95 & 2.75 & 277.5 & 11.61 & 2.37 \\\\
-1670 & 232.9 & 25.72 & 7.17 & 260.9 & 9.97  & 6.41 \\\\
-4707 & 199.6 & 20.42 & 23.6 & 204.0 & 7.43  & 23.08 \\\\
+656  & 238.3 & 26.95 & 2.75 & 277.5 & 11.61 & 2.37 \\
+1670 & 232.9 & 25.72 & 7.17 & 260.9 & 9.97  & 6.41 \\
+4707 & 199.6 & 20.42 & 23.6 & 204.0 & 7.43  & 23.08 \\
 \bottomrule
 \end{tabular}
 \caption{Qwen3~4B Instruct-2507 Q4\_K\_M, médianes de 3~répétitions par point. Données~:
@@ -270,13 +274,114 @@ entre 656 et 4707~tokens) que sur le M2 (\textbf{-24\,\%}), confirmant le goulot
 \paragraph{Réserve.} Le Mac était sur secteur mais avec une batterie à 26\,\%. La mémoire au pic, la consommation
 (\code{powermetrics}) et l'exécution complète de l'agent n'ont pas encore été mesurées sur le M2.
 
-\section{Résultats des runs agent complets}\label{sec:full_runs}
-Les exécutions complètes de l'agent (boucle de correction jusqu'à passage des tests) sont en cours de collecte.
-Cette section sera complétée avec, par plateforme~: taux de réussite aux tests (code qui compile et passe 100\,\% des
-vérifications), nombre d'itérations de correction, temps total par tâche, débit moyen de génération (tok/s), mémoire
-au pic et consommation électrique.
+\section{Débits sur trois plateformes et trois tailles de modèle}\label{sec:speed3}
+Le même script (\code{bench/speed.py}, \code{num\_ctx}~$=8192$, $T=0$, seed 42, extraits de datasheet de 500, 2000 et 6000~tokens cibles,
+soit 656 à 4707~tokens effectifs pour le 4B, 658 à 4709 pour le 8B et le 14B, 3~répétitions par point, médiane) a été exécuté sur une
+\textbf{RTX~5080 réelle} (16~Go, architecture Blackwell, environ \SI{960}{Go/s} de bande passante mémoire annoncée) louée sur RunPod
+(Community Cloud, CUDA~13.0, Ollama~0.40.15, même version que sur le M2 et la 1050~Ti), avec les trois tailles de modèle. Le M2 et
+la 1050~Ti n'ont été mesurés qu'avec le 4B. La colonne « Part GPU » est le rapport \code{size\_vram}/\code{size} relevé par Ollama (\code{/api/ps}) une fois
+le modèle chargé.
 
-\subsection{SX1272 sur le M2 8~Go (Qwen3~4B Instruct-2507, nuit du 2026-11-09)}
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+Plateforme & Modèle & Mémoire & Part & Chargement & \multicolumn{3}{c}{Génération (tok/s)} \\
+\cmidrule(lr){6-8}
+ & & (Go) & GPU & à froid (s) & 656 tok. & 1670 tok. & 4707 tok. \\
+\midrule
+RTX~5080 16~Go & Qwen3 4B & 3{,}9 & 100\,\% & 2{,}3 & 197{,}1 & 194{,}6 & 171{,}5 \\
+RTX~5080 16~Go & Qwen3 8B & 6{,}3 & 100\,\% & 5{,}2 & 121{,}3 & 121{,}1 & 117{,}7 \\
+RTX~5080 16~Go & Qwen3 14B & 10{,}5 & 100\,\% & 12{,}8 & 80{,}7 & 80{,}4 & 80{,}2 \\
+\midrule
+MacBook Air M2 8~Go & Qwen3 4B & 3{,}8 & 100\,\% & 5{,}2 & 26{,}9 & 25{,}7 & 20{,}4 \\
+GTX~1050~Ti 4~Go & Qwen3 4B & 4{,}2 & 58\,\% & 5{,}2 & 11{,}6 & 10{,}0 & 7{,}4 \\
+\bottomrule
+\end{tabular}
+\caption{Débit de génération par plateforme et par modèle (Q4\_K\_M), médianes de 3~répétitions. Les colonnes de contexte donnent la taille du
+prompt du 4B (658, 1672 et 4709~tokens pour le 8B et le 14B). Données~: \code{bench/results/speed-*.json}.}
+\label{tab:speed3}
+\end{table}
+
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+Plateforme & Modèle & \multicolumn{3}{c}{Prompt (tok/s)} & \multicolumn{3}{c}{1er token (s)} \\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}
+ & & 656 & 1670 & 4707 & 656 & 1670 & 4707 \\
+\midrule
+RTX~5080 16~Go & Qwen3 4B & 12\,959 & 13\,546 & 9\,838 & 0{,}05 & 0{,}12 & 0{,}61 \\
+RTX~5080 16~Go & Qwen3 8B & 6\,406 & 8\,419 & 7\,189 & 0{,}10 & 0{,}20 & 0{,}75 \\
+RTX~5080 16~Go & Qwen3 14B & 3\,283 & 4\,607 & 4\,310 & 0{,}20 & 0{,}36 & 1{,}21 \\
+\midrule
+MacBook Air M2 8~Go & Qwen3 4B & 238 & 233 & 200 & 2{,}75 & 7{,}17 & 23{,}60 \\
+GTX~1050~Ti 4~Go & Qwen3 4B & 278 & 261 & 204 & 2{,}37 & 6{,}41 & 23{,}08 \\
+\bottomrule
+\end{tabular}
+\caption{Traitement du prompt et latence du premier token (chargement du modèle et traitement du prompt, mesurés par Ollama). Sur la RTX~5080,
+la latence réseau vers le proxy HTTPS de RunPod n'est \emph{pas} comprise dans ces durées (section~\ref{sec:limites}).}
+\label{tab:prompt3}
+\end{table}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.8\linewidth,height=5.5cm,xlabel={Taille du contexte (tokens)},ylabel={Génération (tok/s)},
+  legend style={at={(0.5,-0.22)},anchor=north},legend columns=3,grid=major,grid style={gray!25},ymin=0]
+\addplot[mark=*,blue] coordinates {(656,197.14) (1670,194.56) (4707,171.45)};
+\addplot[mark=square*,teal] coordinates {(658,121.34) (1672,121.14) (4709,117.66)};
+\addplot[mark=triangle*,red] coordinates {(658,80.66) (1672,80.4) (4709,80.18)};
+\addplot[mark=diamond*,orange] coordinates {(656,26.95) (1670,25.72) (4707,20.42)};
+\addplot[mark=o,gray] coordinates {(656,11.61) (1670,9.97) (4707,7.43)};
+\legend{RTX~5080 4B,RTX~5080 8B,RTX~5080 14B,M2 4B,GTX~1050~Ti 4B}
+\end{axis}
+\end{tikzpicture}
+\caption{Génération en fonction du contexte (médianes, mêmes données que le tableau~\ref{tab:speed3}).}
+\label{fig:speed3}
+\end{figure}
+
+\subsection{Discussion : la génération est limitée par la mémoire}
+À chaque token généré, le GPU relit l'essentiel des poids du modèle~: le débit de génération est donc borné par la bande passante mémoire
+divisée par la taille du modèle, et non par la puissance de calcul. Nos mesures sont cohérentes avec cette lecture. Sur la RTX~5080, le produit
+(taille chargée $\times$ débit) vaut \SIlist{754;765;843}{Go/s} à 1670~tokens pour le 4B, le 8B et le 14B, soit \SIrange{79}{88}{\percent} des \SI{960}{Go/s}
+annoncés (c'est une borne basse, car ce produit ne compte ni le cache KV ni les écritures). Sur le M2, le même calcul donne
+\SI{98}{Go/s}. Le débit décroît avec la taille du modèle mais moins vite que celle-ci~: de 3,9 à \SI{10.5}{Go} (facteur 2,7), la génération passe de 195
+à \SI{80}{tok/s} (facteur 2,4 en médiane à 1670~tokens).
+
+\textbf{Comparaison au 4B.} À 656~tokens, la RTX~5080 génère 7,3~fois plus vite que le M2 (197,14 vs 26,95~tok/s) et 17,0~fois plus vite que la
+GTX~1050~Ti (11,61~tok/s)~; à 4707~tokens, 8,4 et 23,1~fois (171,45 vs 20,42 et 7,43~tok/s). Le 14B sur la RTX~5080
+(80,66 à 80,18~tok/s) génère 3,0 à 3,9~fois plus vite que le 4B sur le M2. Le traitement du prompt suit~: la latence du premier token à 4707~tokens est de
+\SI{0.61}{s} pour le 4B sur la RTX~5080 contre \SI{23.6}{s} sur le M2 et \SI{23.08}{s} sur la GTX~1050~Ti.
+
+\textbf{Effet de la taille de contexte.} Entre 656 et 4707~tokens, le débit de génération du 4B baisse de 36\,\% sur la GTX~1050~Ti, de 24\,\% sur le M2
+et de 13\,\% sur la RTX~5080~; pour le 8B et le 14B sur la RTX~5080, la baisse est de 3\,\% et de 0,6\,\%. Nous n'avons pas isolé la cause de la
+différence entre les tailles de modèle sur la RTX~5080.
+
+\textbf{Ce que permettent 16~Go.} Les trois modèles tiennent à 100\,\% dans la VRAM avec \code{num\_ctx}~$=8192$ (3,9, 6,3 et \SI{10.5}{Go}, cache KV compris).
+Le 14B, qui ne peut pas être chargé sur la GTX~1050~Ti (4~Go) et dont la place sur un M2 de 8~Go (partagés avec l'OS) n'a pas été mesurée, s'exécute donc entièrement
+sur GPU, à un débit supérieur à celui du 4B sur les deux autres machines. Le chargement à froid reste de l'ordre de la dizaine de secondes (\SI{2.3}{s}, \SI{5.2}{s}, \SI{12.8}{s}).
+
+\section{Résultats des runs agent complets}\label{sec:full_runs}
+\subsection{Campagne RTX~5080 16~Go (Qwen3 4B, 8B et 14B, 18~runs)}\label{sec:rtx5080_runs}
+Les exécutions complètes de l'agent (\code{regpilot generate}, avec boucle de correction jusqu'à passage des tests) sont lancées sur la RTX~5080
+louée avec trois modèles (Qwen3 4B, 8B, 14B), deux composants (BME280 et SX1272) et 3~répétitions, soit 18~runs. Les paramètres d'inférence sont ceux de la
+section~\ref{sec:speed3}. Les \runsdone/\runsexpected~runs sont terminés. Les trois runs Qwen3~14B sur le SX1272 ont été relancés après une coupure du pod loué
+(connexion fermée en cours de run, puis API indisponible environ 30~s)~; seuls les runs relancés sont comptés. Le tableau~\ref{tab:full_runs} est régénéré par \code{bench/summarize\_runs.py} à partir du journal des runs,
+sans extrapolation.
+
+\input{data/full_runs.tex}
+
+Sur les \runsdone~runs, \runssucc~passe 100\,\% des tests et \runscompiled~produisent un code qui compile. Le premier est un
+BME280 avec Qwen3~8B, à 3 tests sur 8 (17 vérifications sur 43). Le second est un BME280 avec Qwen3~14B~: il compile, mais l'exécution des tests
+s'arrête sur un dépassement de tampon détecté par AddressSanitizer (\code{memcpy} hors limites dans le tableau de calibration), donc aucun test n'est compté.
+Les 16~autres échouent à la compilation, dont les six runs du 4B et cinq des six runs du 14B. Le
+« tok/s boucle » (environ 100) est inférieur à la moitié du débit de génération mesuré isolément (tableau~\ref{tab:speed3})~: la durée d'un run
+comprend aussi le traitement des prompts, qui grossissent à chaque tour, et les appels réseau. Le 14B ne fait pas mieux que le 8B sur cette tâche~: aucun de ses six runs
+ne passe un seul test, malgré des runs plus longs (jusqu'à \SI{931}{s}). Avec 3~répétitions par configuration et deux runs qui compilent, ce tableau ne permet pas de classer les tailles de modèle
+par taux de réussite.
+
+\subsection{Exécutions de la boucle automatique sur le M2, la GTX~1050~Ti et la RTX~3060}
+Les sous-sections suivantes détaillent, nuit par nuit, les exécutions lancées par la boucle d'amélioration automatique (branche \code{autoloop}, section~\ref{sec:harness}).
+
+\subsubsection{SX1272 sur le M2 8~Go (Qwen3~4B Instruct-2507, nuit du 2026-11-09)}
 Une boucle automatique a enchaîné 9~exécutions de \code{regpilot generate sx1272} sur le M2 8~Go (Qwen3~4B
 Instruct-2507 Q4\_K\_M, maximum de 8~tentatives de compilation/test par exécution). \textbf{Aucune n'a réussi (0/9)}.
 Entre deux exécutions, la boucle a analysé l'échec et commité un correctif du harnais (8~correctifs au total, tous dans
@@ -314,7 +419,7 @@ redéfinies, constantes inventées ou mal orthographiées), et ce problème a pe
 d'erreur ajoutés au harnais. Les huit correctifs n'ont pas fait passer le taux de réussite au-dessus de 0/9~; avec une
 seule exécution par état du harnais, on ne peut pas dire s'ils ont amélioré quoi que ce soit.
 
-\subsection{SX1272 sur le M2 8~Go (nuit du 2026-11-10 au 2026-11-11)}
+\subsubsection{SX1272 sur le M2 8~Go (nuit du 2026-11-10 au 2026-11-11)}
 Le même montage (Qwen3~4B Instruct-2507 Q4\_K\_M, 8~tentatives maximum) a été relancé 6~fois de 23\,h\,02 à 03\,h\,00,
 avec le banc complet de 14~tests (90~vérifications). Là encore \textbf{aucune exécution n'a réussi (0/6)}. Quatre correctifs
 du harnais ont été commités entre les exécutions (tous dans \code{regpilot/agent.py} et ses tests)~; chaque état du
@@ -355,7 +460,7 @@ montre \code{Frf} correct dès la tentative~3~; après le correctif~4, l'exécut
 exécutions n'est pas estimée, et les exécutions~5 et~6, qui suivent, régressent (échec de compilation, puis blocage) sans
 qu'un correctif ait été testé sur elles (plafond de correctifs atteint). Nous ne concluons donc pas à une amélioration établie.
 
-\subsection{SX1272 et BME280 sur le M2 8~Go (nuit du 2026-11-11 au 2026-11-12)}
+\subsubsection{SX1272 et BME280 sur le M2 8~Go (nuit du 2026-11-11 au 2026-11-12)}
 La boucle a lancé 8~exécutions SX1272 puis 4~exécutions BME280 (Qwen3~4B Instruct-2507 Q4\_K\_M, 8~tentatives maximum,
 M2 8~Go). \textbf{Une seule exécution a réussi : SX1272, 14/14 tests (90/90 vérifications), à la tentative~7
 (1/8 sur le SX1272, 0/4 sur le BME280).} Sept correctifs du harnais ont été commités entre les exécutions
@@ -412,7 +517,7 @@ estimée, et le correctif~\#8 (BME280) n'a été suivi que de 3~exécutions BME2
 ASan, compilation), alors que le meilleur résultat BME280 (4/8 tests) précède ce correctif. Aucune exécution BME280 n'a
 passé plus de 4/8 tests sur le M2.
 
-\subsection{BME280 sur trois plateformes (nuit du 2026-11-12 au 2026-11-13)}\label{sec:bme280_3pf}
+\subsubsection{BME280 sur trois plateformes (nuit du 2026-11-12 au 2026-11-13)}\label{sec:bme280_3pf}
 La boucle a lancé 8~séries de BME280 (8~tentatives maximum), soit 20~exécutions~: 7 sur le M2 8~Go, 8 sur la GTX~1050~Ti 4~Go
 et 5 sur la RTX~3060 12~Go. Les deux premières plateformes utilisent Qwen3~4B Instruct-2507 Q4\_K\_M, la RTX~3060 \code{qwen3:14b}.
 \textbf{Aucune exécution n'a réussi (0/20).} Le 14B n'est donc pas, sur cet échantillon, meilleur que le 4B~: son
@@ -483,7 +588,7 @@ après \#8 qui cible cette erreur, le M2 finit sur un conflit de types (la cible
 l'autre sans disparaître~; nous n'avons pas établi pourquoi. Le seul résultat final partiel du 4B (4/8, M2, après \#9)
 est du même ordre que le 4/8 de la nuit précédente.
 
-\subsection{SX1272 avec Qwen3~8B sur le M2 8~Go : échec d'infrastructure}
+\subsubsection{SX1272 avec Qwen3~8B sur le M2 8~Go : échec d'infrastructure}
 Entre 10\,h\,44 et 11\,h\,26 le 2026-11-10, la boucle a lancé 11~exécutions avec \code{qwen3:8b} sur le M2. Toutes
 (0/11) ont été interrompues par le garde-fou de vitesse (\og LLM SERVER TOO SLOW\fg) après \SIrange{181}{192}{s} et
 \numrange{16}{18} tokens générés, soit \SIrange{0.08}{0.10}{tok/s} (seuil~: \SI{1.0}{tok/s}), avec 0~tentative de
@@ -491,7 +596,7 @@ compilation et 0~token de code. Chaque exécution dure \SIrange{208}{275}{s} au 
 à chaque fois à un problème d'infrastructure et n'a modifié aucun code~; nous n'avons pas mesuré la cause (la mémoire
 unifiée de 8~Go est une hypothèse, non vérifiée). Cela ne permet de tirer aucune conclusion sur la capacité du 8B à écrire le driver.
 
-\subsection{Mode pas à pas : squelette puis une fonction à la fois}\label{sec:stepwise}
+\subsubsection{Mode pas à pas : squelette puis une fonction à la fois}\label{sec:stepwise}
 \paragraph{Protocole.} Dans les exécutions précédentes, le modèle écrit le fichier \code{.c} entier. Le mode pas à pas
 (\code{python -m regpilot.cli step bme280}, branche \code{stepwise}) change la répartition du travail. (1)~Le harnais génère
 lui-même un squelette qui compile (includes, fonctions utilitaires, un stub pour chaque fonction de l'en-tête). (2)~Il attribue
@@ -582,6 +687,25 @@ une exécution menée à terme, et sa comparaison avec (b) mêle deux changement
 (a) et (b) de 28 à 59 minutes~: le coût par essai est donc dominé par le débit, comme dans la section précédente.
 (6)~Les mesures de puissance, de VRAM et de mémoire au pic n'ont pas été faites pour ces exécutions (non mesuré).
 
+\section{Effet de la boucle agent à matériel constant}\label{sec:harness}
+Les \runsdone~runs de la RTX~5080 (13~novembre) ont été lancés depuis la branche \code{main} au commit \code{dad8207} (10~novembre).
+En parallèle, une boucle d'amélioration automatique (branche \code{autoloop}) relance l'agent sur le M2 8~Go et la GTX~1050~Ti avec le même modèle
+(\code{qwen3:4b-instruct-2507-q4\_K\_M}) et les mêmes bancs de test. Après chaque série d'échecs, elle analyse les traces et commite un correctif
+de la boucle agent ou du harnais (indices de compilation, rappel du contrat des fonctions en échec, budget de contexte, etc.)~; le modèle et ses poids ne changent pas.
+
+\begin{itemize}
+  \item \textbf{SX1272} : après 43~runs en échec sur le M2, le run du 12~novembre lancé au commit \code{a3ed24e} (33~commits après \code{dad8207})
+        réussit~: \textbf{14 tests sur 14, 90 vérifications sur 90}, en 7~tentatives et \SI{2295}{s} (dont \SI{2274}{s} d'inférence),
+        avec 7~recherches dans la datasheet et 9~lectures de page. Sur la RTX~5080, avec l'ancienne boucle, aucun des 9~runs SX1272 ne compile.
+  \item \textbf{BME280} : sur les runs de la branche \code{autoloop} qui exécutent les tests, le meilleur score était 5~tests sur 8 (28/43 vérifications),
+        atteint 10~fois sur le M2 et la GTX~1050~Ti~; dans la nuit du 13 au 14~novembre, trois runs sur le M2 atteignent 7~tests sur 8 (31/43 vérifications). Les échecs restants portent sur les formules de compensation
+        (dépassements d'entiers signés) et l'indexation des octets de calibration.
+\end{itemize}
+
+Ce résultat n'est pas un taux de réussite~: la boucle change entre deux runs, et un seul run SX1272 a réussi. Il montre cependant que, à modèle
+et matériel identiques, le passage de 0 à 14/14 tests vient de la boucle agent. Rejouer la campagne de la RTX~5080 avec la dernière version de la boucle
+permettrait de séparer l'effet du matériel (taille de modèle, vitesse) de celui de la boucle~; cette campagne n'a pas été faite.
+
 \section{Mesures préliminaires sur RTX~3060 12~Go}\label{sec:rtx3060}
 Une troisième machine, celle d'un ami, est accessible via Tailscale~: un PC Windows avec une RTX~3060 de 12~Go de VRAM
 et Ollama~0.40.16 (le M2 tourne en 0.40.15~: écart de version mineur, dont nous n'avons pas mesuré l'effet). Ollama y est configuré avec
@@ -656,26 +780,31 @@ protocole complet (3~répétitions, tâches de \code{bench/tasks.yaml}).
 Ces deux échecs indiquent des besoins matériels concrets :
 \begin{itemize}
   \item \textbf{La capacité du modèle} : la dégénérescence répétitive sur du code long et très structuré est un défaut
-        connu des petits modèles. Le 8B et le 14B devraient le réduire~: en mode pas à pas, une exécution chacun donne 2/11 tests (8B) et 5/11 (14B), contre 5/11 pour le
-        4B (section~\ref{sec:stepwise})~; avec un lancement par configuration et des variantes de modèle différentes, cela ne montre pas
-        d'effet de la taille. \todo{taux de réussite par taille de modèle, avec répétitions}.
+        connu des petits modèles. Sur les \runsdone~runs de la RTX~5080, le 8B est le seul modèle dont un run passe une partie des tests
+        (section~\ref{sec:full_runs})~; passer du 8B au 14B n'a pas amélioré le résultat.
+        En mode pas à pas, une exécution chacun donne 2/11 tests (8B) et 5/11 (14B), contre 5/11 pour le 4B (section~\ref{sec:stepwise})~;
+        avec un lancement par configuration et des variantes de modèle différentes, cela ne montre pas d'effet de la taille.
   \item \textbf{La vitesse} : à \SI{4}{tok/s}, un driver de 300~lignes ($\approx$4000~tokens) prend environ \SI{17}{min}
         par tentative. Une boucle de correction en 3 à 5~tentatives dure donc plus d'une heure, ce qui la rend
         inutilisable au quotidien.
   \item \textbf{La VRAM} : sur 4~Go, le cache KV d'un contexte de 8k tokens pousse 15~couches sur le CPU.
-        \todo{débit avec \code{num\_ctx}~4096, cache KV q8 et modèle 1.7B entièrement sur le GPU}.
+        Une carte de 16~Go supprime ce débordement~: les trois modèles testés y tiennent à 100\,\% avec \code{num\_ctx}~$=8192$.
+        Le débit avec \code{num\_ctx}~4096, cache KV q8 et modèle 1.7B sur la GTX~1050~Ti n'a pas été mesuré.
 \end{itemize}
 Le M2 8~Go règle déjà le problème de vitesse pour le modèle 4B (section~\ref{sec:compare})~: le modèle et son cache KV de 8k tokens
-tiennent dans la mémoire unifiée, et la génération atteint \SIrange{20}{27}{tok/s}. Reste à savoir si le 8B
-($\approx$\SI{5}{Go} quantifié) y tient encore avec l'OS.
-\todo{Comparaison M2 8~Go et GPU 16~Go~: mémoire au pic, plus gros modèle exécutable, taux de réussite.}
+tiennent dans la mémoire unifiée, et la génération atteint \SIrange{20}{27}{tok/s}. Le 8B (\SI{6.3}{Go} chargé avec \code{num\_ctx}~$=8192$) n'a pas été mesuré sur le M2~; son occupation mémoire avec l'OS reste à vérifier.
 
 Le mode pas à pas (section~\ref{sec:stepwise}) déplace le problème~: la réussite partielle devient mesurable fonction par fonction, et ce
 qui bloque est désormais localisé (les formules de compensation pour le 4B~; l'initialisation
 pour le 8B~; \code{set\_config} pour le 14B). Aucune configuration n'a encore dépassé 5/11 tests, et le plus gros modèle essayé (14B) ne fait
 pas mieux en tests que le 4B~: il fait mieux en vérifications (34/55 contre 26/55), ce qui reste un seul lancement chacun.
 
-\section{Limites}
+Sur la RTX~5080 réelle, le goulot d'étranglement n'est plus la vitesse de génération~: le 14B génère à environ \SI{80}{tok/s} (section~\ref{sec:speed3}),
+soit 3,0 à 3,9~fois le débit du 4B sur le M2. Pourtant, sur les \runsdone~runs, la boucle agent ne produit aucun driver qui passe tous les tests
+(section~\ref{sec:full_runs})~: jusqu'au 14B, la limite observée est la qualité du code généré (échecs de compilation, erreurs mémoire), pas la mémoire ni la vitesse.
+Les valeurs de mémoire au pic et de consommation électrique n'ont pas été mesurées sur les runs complets.
+
+\section{Limites}\label{sec:limites}
 \begin{itemize}
   \item Les mesures préliminaires portent sur 2~exécutions d'une seule tâche, sans répétition. Elles ne sont pas
         encore statistiquement exploitables.
@@ -683,29 +812,39 @@ pas mieux en tests que le 4B~: il fait mieux en vérifications (34/55 contre 26/
         l'exécution~2 (\SI{3.9}{tok/s}) peut en partie venir de cette charge.
   \item Les mesures d'inférence passent par un réseau local (Tailscale) entre le serveur qui orchestre l'agent et le PC
         qui fait l'inférence. Ce réseau ajoute un peu de latence aux appels, mais ne change pas les débits mesurés par Ollama.
-  \item La RTX~5080 est représentée par un GPU loué de 16~Go. Toute conclusion sur la RTX~5080 elle-même sera signalée
-        comme une extrapolation.
+  \item La RTX~5080 est une carte réelle, louée sur RunPod Community Cloud (CUDA~13.0, Ollama~0.40.15), mais elle est
+        installée dans un datacenter et non dans un PC ASUS~: la plateforme hôte (processeur, RAM, refroidissement, alimentation) n'est pas celle d'un
+        poste d'ingénieur, et nous n'avons pas mesuré la consommation électrique. Les débits d'Ollama (tableaux~\ref{tab:speed3} et~\ref{tab:prompt3}) sont mesurés
+        sur la carte~; en revanche l'API est appelée à travers le proxy HTTPS de RunPod, donc la latence réseau s'ajoute au temps de premier token
+        vu par l'agent et n'est pas comprise dans les durées mesurées par Ollama. Nous ne l'avons pas mesurée séparément.
+  \item Les runs agent sur la RTX~5080 se limitent à \runsdone~runs~: 3~répétitions par configuration ne suffisent pas pour une estimation
+        précise d'un taux de réussite. Le M2 et la 1050~Ti n'ont été mesurés qu'avec le 4B.
+  \item Les trois modèles de la RTX~5080 ont été chargés l'un après l'autre (un seul modèle en VRAM à la fois)~; le comportement avec plusieurs modèles résidents n'a pas été testé.
 \end{itemize}
 
 \section{Travaux restants}
 \begin{enumerate}
-  \item Corriger la dégénérescence : pénalité de répétition et arrêt anticipé quand des n-grammes se répètent (la génération
-        fonction par fonction existe désormais, section~\ref{sec:stepwise}).
-  \item Atteindre un premier driver BME280 qui passe 11/11 tests en mode pas à pas (meilleur résultat~: 5/11), puis passer au SX1272 (mock SPI, tests).
+  \item Corriger la dégénérescence : pénalité de répétition, génération du driver fonction par fonction, et arrêt
+        anticipé quand des n-grammes se répètent.
+  \item Atteindre un premier driver BME280 qui passe 8/8 tests en fichier entier (meilleur résultat~: 7/8 sur le M2 avec la boucle automatique) et 11/11 en mode pas à pas (meilleur~: 5/11)~; le SX1272 passe déjà 14/14 (section~\ref{sec:harness}).
+  \item Rejouer les runs 4B/8B/14B de la RTX~5080 avec la dernière version de la boucle agent, et répéter le run SX1272 réussi pour estimer un taux de réussite.
   \item Répéter chaque configuration pas à pas (au moins 3~lancements) et comparer des variantes de modèle équivalentes (Instruct-2507 aux trois tailles)
         pour séparer l'effet de la taille de celui de la variante~; mesurer la puissance et la VRAM sur la 3060.
-  \item Écrire \code{bench/tasks.yaml} et \code{bench/run\_bench.py}, puis lancer la campagne sur les 3~plateformes.
-  \item Compléter les sections marquées \todo{\ldots} avec les mesures réelles.
+  \item Écrire \code{bench/tasks.yaml} et \code{bench/run\_bench.py}, puis lancer la campagne sur les 3~plateformes (la campagne de runs complets sur la RTX~5080 est faite, voir section~\ref{sec:full_runs}).
+  \item Mesurer la mémoire au pic et la consommation électrique pendant les runs complets.
 \end{enumerate}
 
 \section{Conclusion}
 L'infrastructure fonctionne et a été validée : la recherche retrouve le bon passage dans les 5~premiers résultats
 pour 20~questions sur 20, et le banc de test est vérifié dans les deux sens (un driver vide échoue, la référence passe).
-Sur une GTX~1050~Ti, Qwen3~4B ne tient qu'en partie en VRAM et ne dépasse pas \SI{12}{tok/s}. Il sait chercher la
-bonne information, mais n'a pas encore produit de driver complet. Sur un MacBook Air M2 8~Go, le même modèle tient
-entièrement en mémoire GPU et génère environ 3 fois plus vite (\SIrange{20}{27}{tok/s}). Aucune exécution complète du BME280 n'a réussi, mais le mode pas à pas, où le harnais fournit le squelette et où le modèle écrit
-une fonction à la fois, atteint 5 tests sur 11 avec le 4B (1050~Ti) et avec le 14B (3060), et rend la réussite partielle mesurable~; ces résultats
-reposent sur un seul lancement par configuration. La suite de l'étude mesurera ce qu'apportent les
-modèles plus gros et la mémoire supplémentaire, avec des répétitions.
+Sur une GTX~1050~Ti, Qwen3~4B ne tient qu'en partie en VRAM (\SI{58}{\percent} sur GPU) et ne dépasse pas \SI{12}{tok/s}. Sur un MacBook Air M2 8~Go, le même modèle tient
+entièrement en mémoire GPU et génère de \SIrange{20}{27}{tok/s}. Sur une RTX~5080 réelle de 16~Go (louée sur RunPod), le même modèle génère de \SIrange{171}{197}{tok/s},
+et les modèles 8B et 14B tiennent aussi entièrement en VRAM, le 14B à \SI{80}{tok/s} environ. Ces débits sont cohérents avec une génération limitée par la
+bande passante mémoire. En revanche, sur les \runsdone~runs complets sur la RTX~5080, aucun ne produit un driver qui passe tous les tests~: le meilleur résultat est de
+3~tests sur 8 pour le BME280 avec Qwen3~8B, les runs du 4B échouent tous à la compilation, et aucun run du 14B ne passe un seul test. Le matériel n'est donc plus le facteur
+limitant~; le levier est la boucle agent elle-même~: avec une version plus récente de cette boucle, Qwen3~4B
+sur le M2 8~Go a produit un driver SX1272 qui passe 14 tests sur 14 (section~\ref{sec:harness}).
+Le mode pas à pas, où le harnais fournit le squelette et où le modèle écrit une fonction à la fois, rend la réussite partielle mesurable
+(5 tests sur 11 avec le 4B et avec le 14B, un seul lancement par configuration, section~\ref{sec:stepwise}).
 
 \end{document}
