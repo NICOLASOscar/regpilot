@@ -1128,7 +1128,10 @@ def _implicit_func_hints(names: list[str], component: str) -> list[str]:
                 out.append(f"  {n} does not exist: call {hit} instead: {api[hit]}")
             else:
                 out.append(f"  {n} is not in the header or hal.h: if it is your own helper, define it "
-                           "(static) ABOVE its first use in this same file; otherwise remove the call.")
+                           "(static) at FILE SCOPE — top level of the file, outside every function body "
+                           "(a definition inside another function is what 'invalid storage class for "
+                           "function' means and does not compile), above the function that calls it; "
+                           "otherwise remove the call.")
     return out
 
 
@@ -1343,6 +1346,13 @@ def _stall_hints(test_output: str, component: str = "") -> str:
     if implicit:
         hints.append("You call functions that are not declared anywhere: use only the header and "
                      "hal.h API.\n" + "\n".join(_implicit_func_hints(implicit, component)))
+    nested = sorted(set(re.findall(r"invalid storage class for function [‘'](\w+)[’']", test_output)))
+    if nested:
+        hints.append("C has NO nested functions: " + ", ".join(nested) + " is defined INSIDE another "
+                     "function's body (that is exactly what 'invalid storage class for function' means). "
+                     "Move each whole definition OUT to file scope: top level of the file, between the "
+                     "other functions, above the function that calls it. Keep the body unchanged; do "
+                     "not leave a copy inside any function.")
     hints += _arg_count_hints(test_output, component)
     return "\n".join(f"- {h}" for h in hints)
 
@@ -2403,7 +2413,9 @@ def _formula_hints(test_output: str, component: str, cfg: Config | None, header:
         return ("REFERENCE FORMULAS: your computed values are wrong. Below is the datasheet code "
                 f"[{component} p. {best['number']} - {best['section']}], already converted to your "
                 "header's types and struct fields. Paste these functions into your driver EXACTLY "
-                "as written (do not retype, shorten or merge the statements) and call them from "
+                "as written (do not retype, shorten or merge the statements), AT FILE SCOPE: top "
+                "level of the file, outside and above the function that calls them (C does not allow "
+                "a function definition inside another function) and call them from "
                 "your read function on the raw values, in the order they are listed (a value one "
                 "function stores is read by the next ones).\n```c\n" + code[:4000] + "\n```\n")
     return ("REFERENCE FORMULAS: your computed values are wrong. Copy the datasheet code below EXACTLY "
