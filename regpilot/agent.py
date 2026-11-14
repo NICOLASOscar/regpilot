@@ -2626,7 +2626,9 @@ def _digest_test_output(text: str, limit: int) -> str:
     burst read' failed from attempt 2 to 8 without the model ever being shown them."""
     lines = text.split("\n")
     keep = _verdict_lines(lines)
-    n = sum(len(lines[i]) + 1 for i in keep) + len(FIT_CUT)
+    gap = "  [...]"
+    # room for the markers too: at most one gap after each verdict line
+    n = sum(len(lines[i]) + 1 for i in keep) + len(FIT_CUT) + (len(gap) + 1) * (len(keep) - 1)
     for i, line in enumerate(lines):
         if i in keep:
             continue
@@ -2639,7 +2641,7 @@ def _digest_test_output(text: str, limit: int) -> str:
         if i in keep:
             out.append(line)
         elif i - 1 in keep:
-            out.append("  [...]" if cut else FIT_CUT.strip("\n"))
+            out.append(gap if cut else FIT_CUT.strip("\n"))
             cut = True
     return "\n".join(out)
 
@@ -2661,7 +2663,14 @@ def _fit_feedback(text: str, limit: int) -> str:
     PRESSURE bytes at attempts 4, 6 and 8 (t_fine -66374, want 104402), and the RAW DATA BYTES
     hint saying so was dropped every time as a prose section, while the REFERENCE FORMULAS
     it kept were already in the driver. An upstream input error must be fixed before
-    any formula can give the right value."""
+    any formula can give the right value.
+
+    A hint section that quotes test output in a fence (the best run's output in a REGRESSION
+    note) is test output too: it is shortened like the head, never dropped, and the
+    discarded attempt's own output above it may then shrink to its verdict lines. Counted as
+    a code hint it stayed whole (2.8k chars) and pushed the REFERENCE FORMULAS listing out
+    after both rollbacks of mac bme280-20261114-110656 (attempts 3 and 7), so attempts 4 and
+    8 were written without it: invented formulas again, then stub functions."""
     if len(text) <= limit:
         return text
     body, _, tail = text.rstrip().rpartition("\n")
@@ -2674,7 +2683,15 @@ def _fit_feedback(text: str, limit: int) -> str:
         return len(head) + sum(len(h) + 1 for h in hints) + omit + len(tail) + 2
 
     def kind(h: str) -> str:
-        return "flagged" if WRONG_MARK in h and "```" not in h else "code" if "```" in h else "prose"
+        if "```" not in h:
+            return "flagged" if WRONG_MARK in h else "prose"
+        return "output" if any(_STATUS_LINE.match(l) for l in h.split("\n")) else "code"
+
+    def digest(text: str, floor: int = _MIN_TEST_OUTPUT) -> str:
+        over = size() - limit
+        if over <= 0 or len(text) <= floor:
+            return text
+        return _digest_test_output(text, max(floor, len(text) - over))
 
     def drop(which: str) -> None:
         for i in range(len(hints) - 1, -1, -1):
@@ -2685,8 +2702,10 @@ def _fit_feedback(text: str, limit: int) -> str:
                 del hints[i]
 
     drop("prose")
-    if size() > limit and len(head) > _MIN_TEST_OUTPUT:
-        head = _digest_test_output(head, max(_MIN_TEST_OUTPUT, len(head) - (size() - limit)))
+    quoted = [i for i, h in enumerate(hints) if kind(h) == "output"]
+    head = digest(head, 0 if quoted else _MIN_TEST_OUTPUT)
+    for i in quoted:
+        hints[i] = digest(hints[i])
     drop("code")
     drop("flagged")
     parts = [head, *hints]

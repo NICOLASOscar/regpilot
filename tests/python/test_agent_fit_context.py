@@ -140,3 +140,51 @@ def test_feedback_cut_keeps_a_verdict_for_every_failing_test():
     assert "FAIL test_words:29:" not in out and "runtime error" not in out
     assert FIT_CUT.strip() in out and out.count("\n```") % 2 == 0
     assert "- a = b; <- WRONG" in out
+
+
+def _rollback_feedback() -> str:
+    from regpilot.agent import _regression_note
+    checks = "\n".join(f"  FAIL check_measurement:{i}: raw T={i}: temperature {i}, want {i + 1} (0.01 degC)"
+                       for i in range(30))
+    best = ("[PASS] init_ok\n  FAIL test_words:9: dig_H4: got 1 want 2\n[FAIL] words\n" + checks
+            + "\n[FAIL] read_compensation\n[PASS] soft_reset\nRESULT 2/4 tests passed (9/43 checks)\n"
+            + "drv.c:9:1: runtime error: signed integer overflow\n" * 4)
+    worse = ("[PASS] init_ok\n  FAIL test_reset:5: reset value never written\n[FAIL] soft_reset\n"
+             + checks + "\nRESULT 1/4 tests passed (5/43 checks)")
+    listing = "\n".join(f"var{i} = (var{i - 1} * {i}) >> 3;" for i in range(1, 80))
+    return (_regression_note(7, worse, 5, best)
+            + "REFERENCE FORMULAS: your computed values are wrong. Paste these:\n```c\n"
+            + listing + "\n```\n"
+            "REQUIRED BEHAVIOUR of the failing functions:\n" + "- step\n" * 30
+            + "Find the cause in the datasheet if needed, then resend the COMPLETE fixed driver "
+              "in one ```c block.")
+
+
+def test_rollback_feedback_shortens_quoted_best_output_before_dropping_formulas():
+    """mac bme280-20261114-110656: after each rollback the REGRESSION note's quoted best
+    output stayed whole and the REFERENCE FORMULAS listing was dropped instead."""
+    from regpilot.agent import _fit_feedback
+    fb = _rollback_feedback()
+    limit = len(fb) - 2600
+    out = _fit_feedback(fb, limit)
+    assert len(out) <= limit
+    assert "var1 = (var0 * 1) >> 3;" in out and "var79 = (var78 * 79) >> 3;" in out
+    assert "REFERENCE FORMULAS" not in out.split("[omitted")[-1]
+    assert "REGRESSION: attempt 7" in out and "Start from THAT code" in out
+    # the best run keeps a verdict for every test, the discarded one its first lines
+    for line in ("[FAIL] words", "FAIL test_words:9: dig_H4: got 1 want 2", "[FAIL] read_compensation",
+                 "[PASS] soft_reset", "RESULT 2/4 tests passed (9/43 checks)",
+                 "Test harness output for attempt 7:", "[FAIL] soft_reset"):
+        assert line in out
+    assert "runtime error" not in out
+    assert out.count("\n```") % 2 == 0
+    assert out.endswith("resend the COMPLETE fixed driver in one ```c block.")
+
+
+def test_digest_counts_its_cut_markers():
+    from regpilot.agent import _digest_test_output
+    text = "Test harness output for attempt 2:\n```\n" + "\n".join(
+        f"  FAIL test_{t}:{i}: value got {i}, want {i + 1}\n" * 6 + f"[FAIL] {t}"
+        for i, t in enumerate("abcdefgh")) + "\nRESULT 0/8 tests passed (0/48 checks)\n```"
+    for limit in range(900, len(text), 97):
+        assert len(_digest_test_output(text, limit)) <= limit
