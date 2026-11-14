@@ -59,6 +59,16 @@ NUM_PREDICT = 3500
 # code/feedback. Ratio measured on that first prompt (dense C: 18.2k chars, 6852 tok).
 CHARS_PER_TOKEN = 2.6
 GEN_RESERVE_TOKENS = 2000    # room for the answer: a full driver is ~1800 tokens
+# Both figures are only starting points (_prompt_budget). On bme280 the server counted 2.35
+# chars per token and the 4B model's commented drivers ran 2600-3000 tokens, so prompt +
+# answer exceeded num_ctx at nearly every fix turn of ~40 runs (mac
+# bme280-20261114-213120: 6837+3500, 6853+2720, 6596+3500 tokens for 8192). Ollama then
+# shifts the window WHILE the model writes, dropping the oldest messages (the header): at
+# those three turns the answer went wrong exactly where the window filled up -- a
+# set_config with invented parameters ~1350 tokens in, bme280_read forgotten or replaced
+# by an invented bme280_read_compensation -- even with the REFERENCE FORMULAS in view.
+MIN_CHARS_PER_TOKEN = 2.0
+ANSWER_GROWTH_TOKENS = 300   # a fixed driver is a little longer than the one it replaces
 # LLM server watchdog (infrastructure, not model behaviour). The client used to wait
 # forever: one run sat 75 min on its first turn with an empty trace while the Ollama host
 # streamed ~0.1 tok/s (model partly offloaded, host swapping). Healthy hosts stream
@@ -2412,6 +2422,43 @@ def _formula_hints(test_output: str, component: str, cfg: Config | None, header:
             "```\n" + text[:4500] + "\n```\n")
 
 
+def _prompt_budget(num_ctx: int, sent_chars: int = 0, sent_tokens: int = 0,
+                   answer_tokens: int = 0) -> int:
+    """Chars the next prompt may hold so that prompt + answer fit in num_ctx.
+
+    sent_chars/sent_tokens: size of the previous request as built here and as counted by
+    the server (its chars-per-token ratio replaces the CHARS_PER_TOKEN guess, never above
+    it). answer_tokens: length of the model's latest complete driver; the next answer is a
+    resend of that file, so that much room plus ANSWER_GROWTH_TOKENS is left free (at least
+    GEN_RESERVE_TOKENS, at most what one answer may generate, NUM_PREDICT)."""
+    ratio = CHARS_PER_TOKEN
+    if sent_chars > 0 and sent_tokens > 0:
+        ratio = min(CHARS_PER_TOKEN, max(MIN_CHARS_PER_TOKEN, sent_chars / sent_tokens))
+    reserve = min(NUM_PREDICT, max(GEN_RESERVE_TOKENS, answer_tokens + ANSWER_GROWTH_TOKENS))
+    return int((num_ctx - reserve) * ratio)
+
+
+_COMMENT = re.compile(r'''"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|//[^\n]*|/\*.*?\*/''', re.S)
+
+
+def _strip_comments(code: str) -> str:
+    """The driver without its comments (string/char literals untouched); lines left empty
+    by the removal are dropped, the code lines themselves are unchanged.
+
+    The driver is the largest thing the model re-reads and re-writes at every attempt, and
+    a quarter of the 4B model's file was comments (bme280-20261114-213120 attempt 5: 5.7k
+    chars, 4.5k without). It copies the style of its previous answer, so a comment-free
+    history costs fewer tokens twice: in the prompt and in the next answer."""
+    marked = _COMMENT.sub(lambda m: m.group(0) if m.group(0)[0] in "\"'" else "\0", code)
+    out = []
+    for line in marked.split("\n"):
+        if "\0" not in line:
+            out.append(line)
+        elif line.replace("\0", "").strip():
+            out.append(line.replace("\0", " ").rstrip())
+    return "\n".join(out)
+
+
 def _result_line(test_output: str) -> str:
     c = re.search(r"^\[(?:CRASH|HANG)\] .*?:[^,\n]*", test_output, re.M)
     if c:
@@ -2753,6 +2800,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     streaks: dict[str, int] = {}   # failed check -> consecutive attempts failing
     passed: dict[str, tuple[int, str, str]] = {}   # test -> (attempt, fn, its passing code)
     guard_rounds = 0
+    sent_chars = sent_tokens = answer_tokens = 0   # measured inputs of _prompt_budget
     api = _header_protos(ROOT / f"specs/{component}.h")
 
     while res.turns < max_turns and res.attempts < cfg.max_iterations:
@@ -2765,8 +2813,9 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 "Research budget used. Do not call tools. Write the COMPLETE driver now, "
                 "in one ```c block, using what you found."})
         task_level = _fit_context(
-            messages, int((cfg.num_ctx - GEN_RESERVE_TOKENS) * CHARS_PER_TOKEN),
+            messages, _prompt_budget(cfg.num_ctx, sent_chars, sent_tokens, answer_tokens),
             lambda lv: _task_prompt(component, header, hal, contract, lv), task_level)
+        sent_chars = _prompt_chars(messages)
         content, calls, last, looped = "", [], None, False
         chunks, t_first, infra = 0, None, ""
         try:
@@ -2803,6 +2852,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             break
         dt = time.perf_counter() - tl
         pe = (last.prompt_eval_count or 0) if last and not looped else 0
+        sent_tokens = pe   # 0 (no count for this request) -> default ratio next turn
         ec = (last.eval_count or 0) if last and not looped else len(content) // 3
         res.tokens_prompt += pe
         res.tokens_gen += ec
@@ -2811,7 +2861,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         gen_tps = ec / (ed / 1e9) if ed else (ec / dt if dt else 0)
         msg = type("M", (), {"content": content, "tool_calls": calls})()
         log(turn=res.turns, kind="llm", seconds=round(dt, 2), prompt_tokens=pe, gen_tokens=ec,
-            gen_tps=round(gen_tps, 1), looped=looped,
+            gen_tps=round(gen_tps, 1), looped=looped, prompt_chars=sent_chars,
             load_s=round(((last.load_duration or 0) if last and not looped else 0) / 1e9, 2),
             tool_calls=[tc.function.name for tc in calls], content=content[:4000])
         say(f"turn {res.turns}: {dt:5.1f}s  ctx {pe:5d} tok  gen {ec:4d} tok @ {gen_tps:4.1f} tok/s"
@@ -2885,11 +2935,13 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 nudged = True
             continue
 
-        code, restored = _restore_missing(m.group(1), prev_code, list(api))
+        code, restored = _restore_missing(_strip_comments(m.group(1)), prev_code, list(api))
         code, retyped = _fix_signatures(code, api)
-        if restored or retyped:
-            # keep the history showing the complete file, so the next answer starts from it
-            entry["content"] = entry["content"][:m.start(1)] + code + entry["content"][m.end(1):]
+        if not (truncated or restored):   # a complete file: the size of the next answer
+            answer_tokens = ec
+        # the history shows the file as tested (comment-free, complete, header prototypes),
+        # so the next answer starts from it
+        entry["content"] = entry["content"][:m.start(1)] + code + entry["content"][m.end(1):]
         sig = _submission_sig(code)
         if _resends(sig, prev_sig):
             # Same code as last attempt (comments aside): at temperature 0 the model is
