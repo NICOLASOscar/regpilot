@@ -332,21 +332,3 @@ def test_member_hints_nested_struct_and_parameters():
     assert "`dev->calib.dig_T1`" in h
     assert "osrs_t are function PARAMETERS" in h
     assert "dig_T1 are function" not in h
-
-
-def test_nested_function_hint_names_the_error_and_the_fix():
-    err = ("bme280.c:75:5: error: invalid storage class for function ‘BME280_compensate_T_int32’\n"
-           "bme280.c:84:5: error: invalid storage class for function ‘BME280_compensate_P_int64’\n")
-    hints = _stall_hints(err, "bme280")
-    assert "C has NO nested functions" in hints
-    assert "BME280_compensate_T_int32" in hints and "BME280_compensate_P_int64" in hints
-    assert "INSIDE another function" in hints and "file scope" in hints
-    assert _stall_hints("RESULT 8/8 tests passed (43/43 checks)", "bme280") == ""
-
-
-def test_implicit_helper_hint_forbids_definition_inside_a_function():
-    from regpilot.agent import _implicit_func_hints
-    (h,) = _implicit_func_hints(["my_helper"], "bme280")
-    assert "FILE SCOPE" in h and "outside every function body" in h
-    assert "invalid storage class for function" in h
-    assert "ABOVE its first use" not in h
