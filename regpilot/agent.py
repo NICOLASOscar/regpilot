@@ -1481,26 +1481,80 @@ _ARRAY_DECL = re.compile(r"\b(?:u?int\d+_t|(?:unsigned\s+)?char)\s+(\w+)\s*\[\s*
 _BUF_ARG = re.compile(r"(?:\(\s*uint8_t\s*\*\s*\)\s*)?(?:&\s*(\w+)\s*\[\s*(\d+)\s*\]|(\w+)(?:\s*\+\s*(\d+))?)")
 
 
+def _bus_transfers(text: str, sizes: dict[str, int]) -> list[tuple[str, int, int]]:
+    """(array, first index, byte count) of every constant-length hal_* bus transfer in
+    `text` into one of the arrays in `sizes` (name -> declared elements)."""
+    found = []
+    for c in _BUS_CALL.finditer(text):
+        args = _c_args(text, c.end())
+        count = _c_value(args[-1], {}, sizes) if args and len(args) >= 2 else None
+        m = _BUF_ARG.fullmatch(args[-2]) if count else None
+        name = m and (m.group(1) or m.group(3))
+        if name in sizes:
+            found.append((name, int(m.group(2) or m.group(4) or 0), count))
+    return found
+
+
 def _overrun_hint(stmt: str, body: str) -> str:
     """Size a bus transfer that runs past its local array, from the crashing statement and
     the function it is in. The bare 'past the end of a buffer' was not enough for qwen3:4b
     (mac bme280-20261115-022100: `uint8_t buf[2]` filled with 9 bytes at attempt 5, then
     `hal_i2c_read(.., &buf[24], 7)` into `buf[26]` at attempts 6 AND 7)."""
     sizes = {n: int(v) for n, v in _ARRAY_DECL.findall(body)}
-    for c in _BUS_CALL.finditer(stmt):
-        args = _c_args(stmt, c.end())
-        count = _c_value(args[-1], {}, sizes) if args and len(args) >= 2 else None
-        m = _BUF_ARG.fullmatch(args[-2]) if count else None
-        name = m and (m.group(1) or m.group(3))
-        if not name or name not in sizes:
-            continue
-        first, size = int(m.group(2) or m.group(4) or 0), sizes[name]
-        if first + count > size:
+    for name, first, count in _bus_transfers(stmt, sizes):
+        if first + count > sizes[name]:
             return (f"It transfers {count} bytes into {name}[{first}]..{name}[{first + count - 1}], but "
-                    f"`{name}` is declared with only {size} elements ({name}[0]..{name}[{size - 1}]). "
+                    f"`{name}` is declared with only {sizes[name]} elements ({name}[0]..{name}[{sizes[name] - 1}]). "
                     f"Give each burst read its own array of at least as many bytes as the call "
                     f"transfers (here {count}) and index that array from 0.\n")
     return ""
+
+
+MAX_GROWN_ARRAY = 1024   # a larger "needed size" is a wrong index, not a short declaration
+
+
+def _grow_arrays(code: str) -> tuple[str, list[str]]:
+    """Enlarge the local arrays that a function's own constant-length bus transfers or
+    constant indexes run past, so the driver is tested instead of aborting on a sanitizer
+    stack-buffer-overflow. Sizing hints did not stick: qwen3:4b lost attempts 5-7 of mac
+    bme280-20261115-022100 and attempts 5 and 8 of ...-024415 to this slip (`uint8_t buf[2]`
+    filled with 9 bytes; `hal_i2c_read(.., buf + 25, 2)` into `buf[26]` in the LAST attempt,
+    after the _overrun_hint text), each a whole attempt with no test verdict; 156 of the
+    981 attempts kept in workspace/autoloop have such an array. Only the declared size
+    changes, to what the model's code already uses: what is read and how the bytes are
+    combined stays the model's job, and the note says which elements no transfer fills.
+    Left alone: arrays declared twice in the function, multi-dimensional ones, and arrays
+    used in sizeof (their size is a transfer length). Returns (code, a line per array)."""
+    notes = []
+    for fn, text in _func_defs(code).items():
+        body = new = text[text.index("{"):]
+        decls: dict[str, list[re.Match]] = {}
+        for d in _ARRAY_DECL.finditer(body):
+            decls.setdefault(d.group(1), []).append(d)
+        sizes = {n: int(ds[0].group(2)) for n, ds in decls.items()
+                 if len(ds) == 1 and not body[ds[0].end():].lstrip().startswith("[")
+                 and not re.search(rf"\bsizeof\s*\(?\s*{n}\b", body)}
+        filled = dict.fromkeys(sizes, 0)   # array -> elements its bus transfers reach
+        for name, first, count in _bus_transfers(body, sizes):
+            filled[name] = max(filled[name], first + count)
+        for name, size in sizes.items():
+            d = decls[name][0]
+            used = max((int(i, 0) + 1 for i in re.findall(
+                rf"(?<![\w.>]){name}\s*\[\s*(0[xX][0-9A-Fa-f]+|\d+)\s*\]",
+                body[:d.start()] + body[d.end():])), default=0)
+            need = max(filled[name], used)
+            if not size < need <= MAX_GROWN_ARRAY:
+                continue
+            new = new.replace(d.group(0), re.sub(r"\d+(\s*\])$", rf"{need}\1", d.group(0)), 1)
+            why = (f"a bus transfer writes up to {name}[{filled[name] - 1}]" if filled[name] > size
+                   else f"the code uses {name}[{used - 1}]")
+            if 0 < filled[name] < used:
+                why += (f"; the bus transfers fill only {name}[0]..{name}[{filled[name] - 1}], so "
+                        f"{name}[{filled[name]}]..{name}[{used - 1}] hold garbage until a read fills them")
+            notes.append(f"`{name}` in {fn}(): {size} -> {need} elements ({why})")
+        if new != body:
+            code = code.replace(text, text[:len(text) - len(body)] + new, 1)
+    return code, notes
 
 
 def _crash_report(out: str, component: str, code: str = "") -> str:
@@ -3101,6 +3155,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
 
         code, restored = _restore_missing(_strip_comments(m.group(1)), prev_code, list(api))
         code, retyped = _fix_signatures(code, api)
+        code, grown = _grow_arrays(code)
         if not (truncated or restored):   # a complete file: the size of the next answer
             answer_tokens = ec
         # the history shows the file as tested (comment-free, complete, header prototypes),
@@ -3168,6 +3223,12 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             out = _clip(head + "\nNOTE: the harness changed the return/parameter types of "
                    + ", ".join(retyped) + " to the exact header prototypes (your parameter names "
                    "kept). Copy the header prototypes exactly.\n" + rest, MAX_FEEDBACK_CHARS)
+        if grown:
+            head, _, rest = out.partition("\n")
+            out = _clip(head + "\nNOTE: these arrays were declared too small for your own code "
+                   "(a crash); the harness enlarged them:\n  " + "\n  ".join(grown)
+                   + "\nDeclare every array as large as the longest transfer into it and the "
+                   "highest index you use.\n" + rest, MAX_FEEDBACK_CHARS)
         prev_out, focused, focus_tokens = out, False, 0
         res.tests = _result_line(out)
         _record_passes(out, prev_code, res.attempts, contract, component, passed)

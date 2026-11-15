@@ -371,3 +371,33 @@ def test_overrun_hint_forms_and_silence():
     assert _overrun_hint("hal_i2c_read(a, 0x10, out, 9);", body) == ""        # size unknown
     assert _overrun_hint("dev->x = buf[30];", body) == ""                      # not a bus call
     assert _overrun_hint("", "") == ""
+
+
+def test_grow_arrays_sizes_local_arrays_to_the_code_that_uses_them():
+    from regpilot.agent import _grow_arrays
+    code, notes = _grow_arrays(OVERRUN_CODE)                 # &buf[24], 7 into buf[26]
+    assert "uint8_t buf[31];" in code and "uint8_t small[2];" in code
+    assert notes == ["`buf` in foo_init(): 26 -> 31 elements (a bus transfer writes up to buf[30])"]
+    assert _grow_arrays(code) == (code, [])                  # nothing left to enlarge
+
+    src = ("int foo_read(foo_dev_t *dev) {\n"
+           "    uint8_t raw[6] = {0};\n"
+           "    if (hal_spi_read(0x10, raw, 6) != 0) return -1;\n"
+           "    dev->x = raw[6] << 8 | raw[0x07];\n"
+           "    return 0;\n}\n")
+    code, (note,) = _grow_arrays(src)
+    assert "uint8_t raw[8] = {0};" in code and "raw[6] << 8 | raw[0x07]" in code
+    assert "6 -> 8 elements (the code uses raw[7]" in note
+    assert "fill only raw[0]..raw[5], so raw[6]..raw[7] hold garbage" in note
+
+
+def test_grow_arrays_leaves_ambiguous_arrays_alone():
+    from regpilot.agent import MAX_GROWN_ARRAY, _grow_arrays
+    for body in ("uint8_t b[4]; hal_i2c_read(a, 0x10, b, sizeof(b)); x = b[5];",   # size is a length
+                 "uint8_t b[2][4]; x = b[3][1];",                                # 2-D
+                 "if (a) { uint8_t b[2]; x = b[3]; } else { uint8_t b[8]; }",    # declared twice
+                 "uint8_t b[4]; x = b[3]; y = dev->b[9]; z = cb[7];",            # other objects
+                 f"uint8_t b[4]; x = b[{MAX_GROWN_ARRAY}];",                     # a wrong index
+                 "x = table[9];"):                                               # not a local
+        src = "static const uint8_t table[4] = {1, 2, 3, 4};\nint foo_f(uint8_t a) {\n    " + body + "\n    return 0;\n}\n"
+        assert _grow_arrays(src) == (src, []), body
