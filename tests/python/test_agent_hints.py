@@ -323,6 +323,23 @@ def test_byteswap_hint_detects_swapped_words_only():
     assert _byteswap_hints("  FAIL x:1: dig_H1: got 0 want 75\n  FAIL y:2: temperature 1555, want 2039\n") == ""
 
 
+def test_byteswap_hint_quotes_wrong_combine_lines_with_fix():
+    from regpilot.agent import _byteswap_hints
+    out = "  FAIL test_calibration_words:81: dig_T: got 17775 28520, want 28485 26735\n"
+    code = ("  t1 = (buf[0] << 8) | buf[1];\n"
+            "  p2 = (int16_t)(buf[8] << 8) | buf[9];\n"
+            "  h4 = (buf[26] << 4) | (buf[27] & 0x0F);\n"   # not a <<8 swap: must not be quoted
+            "  var1 = (int32_t)raw_temp_msb << 12;\n")      # not a two-byte combine: not quoted
+    h = _byteswap_hints(out, code)
+    assert "`t1 = (buf[0] << 8) | buf[1]`" in h and "`t1 = buf[0] | (buf[1] << 8)`" in h
+    assert "`p2 = (int16_t)(buf[8] << 8) | buf[9]`" in h
+    assert "`p2 = (int16_t)(buf[8] | (buf[9] << 8))`" in h
+    assert "h4" not in h and "var1" not in h
+    assert "buf[i] | (buf[i+1] << 8)" in h
+    # no code given: prose-only hint, still fires
+    assert "BYTE ORDER" in _byteswap_hints(out)
+
+
 def test_member_hints_nested_struct_and_parameters():
     from regpilot.agent import _member_hints
     out = ("x.c:26:8: error: ‘bme280_dev_t’ has no member named ‘dig_T1’\n"

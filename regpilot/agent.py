@@ -1775,15 +1775,28 @@ def _regression_note(attempt: int, out: str, best_attempt: int, best_out: str,
             f"```\n{best_out}\n```\n")
 
 
+_SWAP_COMBINE = re.compile(
+    r"(\w+)\s*=\s*(\(\s*(?:u?int(?:8|16|32)_t|unsigned|short|long|int)\s*\)\s*)?"
+    r"\(?\s*([\w.\->]+?\s*\[\s*(?:0[xX][0-9A-Fa-f]+|\d+)\s*\])\s*<<\s*8\s*\)?\s*\|\s*"
+    r"([\w.\->]+?\s*\[\s*(?:0[xX][0-9A-Fa-f]+|\d+)\s*\])")
+
+
 def _swap16(v: int) -> int:
     u = v & 0xFFFF
     return ((u & 0xFF) << 8) | (u >> 8)
 
 
-def _byteswap_hints(test_output: str) -> str:
+def _byteswap_hints(test_output: str, code: str = "") -> str:
     """Detect multi-byte values assembled in the wrong byte order: every got/want pair of a
     failing check where got, read as 16 bits, is exactly want with its two bytes swapped.
-    An 8B model kept building LSB-first calibration words MSB-first and never noticed."""
+    An 8B model kept building LSB-first calibration words MSB-first and never noticed.
+
+    When the swap is proven, also quote the driver's own MSB-first combine lines with their
+    exact swapped replacement: bme280-20261115-040637 (mac, qwen3:4b) spent all 7 fix turns as
+    focus turns (tools off, so 'check the datasheet' was unactionable), got this hint from
+    attempt 5 on, and still resent `t1 = (buf[0] << 8) | buf[1];` unchanged in attempts 6-8
+    (dig_T got 17775 want 28485). The WRONG_MARK lines are prose-flagged sections, which
+    _fit_feedback drops last, so they survive a tight context window."""
     hits = []
     for line in test_output.splitlines():
         if "FAIL" not in line:
@@ -1797,10 +1810,27 @@ def _byteswap_hints(test_output: str) -> str:
                     hits.append(f"got {a} (0x{a & 0xFFFF:04X}) want {b} (0x{b & 0xFFFF:04X})")
     if not hits:
         return ""
-    return ("BYTE ORDER: these values are exactly the expected ones with their two bytes swapped: "
+    text = ("BYTE ORDER: these values are exactly the expected ones with their two bytes swapped: "
             + "; ".join(list(dict.fromkeys(hits))[:4])
-            + ". You combined the two bytes in the wrong order. Check the datasheet: if the LSB is "
-              "at the lower register address, the word is buf[i] | (buf[i+1] << 8).\n")
+            + ". The first byte read (lowest register address) is the LSB here -- the hex pairs "
+              "above prove it: got is want with its two bytes exchanged.")
+    if code:
+        lines = []
+        for m in _SWAP_COMBINE.finditer(code):
+            lhs, cast, a, b = m.group(1), m.group(2) or "", m.group(3), m.group(4)
+            stmt = re.sub(r"\s+", " ", m.group(0)).strip()
+            fix = f"{a} | ({b} << 8)"
+            if cast:
+                fix = f"{cast}({fix})"
+            lines.append(f"- `{stmt}` {WRONG_MARK} -> `{lhs} = {fix}`")
+        lines = list(dict.fromkeys(lines))
+        if lines:
+            text += ("\nSwap the operands in every one of your lines that builds a 16-bit word "
+                     "MSB-first:\n" + "\n".join(lines[:6])
+                     + (f"\n- ... and {len(lines) - 6} more like these." if len(lines) > 6 else ""))
+    text += ("\nA 16-bit value read from consecutive registers is buf[i] | (buf[i+1] << 8), "
+             "not (buf[i] << 8) | buf[i+1].\n")
+    return text
 
 
 _GOT_WANT = re.compile(r"=\s*(-?\d+)\s*,\s*want\s+(-?\d+)\b")
@@ -3241,7 +3271,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 + ("\n".join(h for h in (_stall_hints(prev_out, component),
                                           _bounds_hints(prev_out, prev_code).rstrip(),
                                           _short_read_hints(prev_out, prev_code, component, header).rstrip(),
-                                          _byteswap_hints(prev_out).rstrip(),
+                                          _byteswap_hints(prev_out, prev_code).rstrip(),
                                           _register_coverage_hints(prev_out, prev_code, header).rstrip(),
                                           _raw_data_hints(prev_out, prev_code, component, cfg).rstrip(),
                                           _layout_hints(prev_out, prev_code, component, cfg).rstrip(),
@@ -3348,7 +3378,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 _lost_pass_hints(o, prev_code, passed),
                 _bounds_hints(o, prev_code),
                 _short_read_hints(o, prev_code, component, header),
-                _byteswap_hints(o),
+                _byteswap_hints(o, prev_code),
                 _register_coverage_hints(o, prev_code, header),
                 _raw_data_hints(o, prev_code, component, cfg),
                 _layout_hints(o, prev_code, component, cfg),
