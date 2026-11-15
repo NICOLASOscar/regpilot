@@ -329,6 +329,8 @@ def _binop_at_or_after(line: str, col: int) -> int | None:
     UBSan reports the operator of the overflowing operation (bme280-20261115-045014
     attempt 8: .c:35:35 -> the '-' of `... << 14) - ...`, .c:36:52 -> the '*' of
     `(v >> 15) * (v >> 15)`)."""
+    if not line:   # a blank line has no operator (and no index 0 to test)
+        return None
     start = max(0, min(col - 1, len(line) - 1))
     if _is_binop(line, start):
         return start
@@ -429,7 +431,9 @@ def _overflow_hints(code: str, header: str = "", limit: int = 2, test_output: st
                                     test_output):
         no = int(ln)
         expr = expr.split(" cannot be represented")[0].strip()
-        if 0 < no <= len(lines) and not _WIDE.search(re.sub(r"//.*", "", lines[no - 1])):
+        # no _WIDE filter here: UBSan proves this operation ran in 32 bits, whatever casts
+        # the line has (`(int32_t)(int64_t)a * b` narrows again before the product)
+        if 0 < no <= len(lines):
             raw = re.sub(r"//.*", "", lines[no - 1])
             add(no, stmt_hit(raw, f"UBSan: `{expr}` is evaluated in 32-bit `int` and overflows at runtime",
                              col=int(col)))
@@ -3225,6 +3229,16 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     focus_tokens = 0   # answer size expected from a one-function turn (0: whole file)
     focus_turns: dict[str, int] = {}   # function short name -> one-function turns spent on it
     api = _header_protos(ROOT / f"specs/{component}.h")
+    shown_att = 0   # the attempt whose test output is in prev_out / the feedback
+
+    def tested() -> str:
+        """The file of attempt shown_att as it was compiled. UBSan line numbers refer to it,
+        not to prev_code: the harness adds the rd()/wr() helpers (and a missing #include)
+        on top, so every line is shifted. mac bme280-20261115-092940 attempt 5: UBSan named
+        bme280.c:25, 27, 38, 40; in prev_code those were other lines, one of them blank, and
+        the run died on an IndexError while building the feedback."""
+        f = run_dir / f"{component}.attempt{shown_att}.c"
+        return f.read_text() if f.exists() else prev_code
 
     while res.turns < max_turns and res.attempts < cfg.max_iterations:
         res.turns += 1
@@ -3390,7 +3404,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                                           _formula_hints(prev_out, component, cfg, header).rstrip(),
                                           _offset_hints(prev_out, prev_code, contract,
                                                         component).rstrip(),
-                                          _overflow_hints(prev_code, header, 3, prev_out).rstrip()) if h)
+                                          _overflow_hints(tested(), header, 3, prev_out).rstrip()) if h)
                    or "- Read each compiler error and fix that exact line.")
                 + ("\n" + focus if (focus := _focus_request(prev_out, contract, component))
                    else "\nResend the COMPLETE fixed driver in one ```c block.")})
@@ -3455,7 +3469,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                    "(a crash); the harness enlarged them:\n  " + "\n  ".join(grown)
                    + "\nDeclare every array as large as the longest transfer into it and the "
                    "highest index you use.\n" + rest, MAX_FEEDBACK_CHARS)
-        prev_out, focused, focus_tokens = out, False, 0
+        prev_out, focused, focus_tokens, shown_att = out, False, 0, res.attempts
         res.tests = _result_line(out)
         _record_passes(out, prev_code, res.attempts, contract, component, passed)
         log(turn=res.turns, kind="test", attempt=res.attempts, ok=ok, output=out)
@@ -3474,7 +3488,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             entry["content"] = f"```c\n{best_code.rstrip()}\n```"
             prev_sig, prev_code, prev_out = _submission_sig(best_code), best_code, best_out
             head = lambda shown, bad=out: _regression_note(res.attempts, bad, best_att, shown)
-            out = best_out
+            out, shown_att = best_out, best_att
             broken_streak = 0
         else:
             if not best or score >= best[0]:
@@ -3496,7 +3510,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 _layout_hints(o, prev_code, component, cfg),
                 _formula_hints(o, component, cfg, header),
                 _offset_hints(o, prev_code, contract, component),
-                _overflow_hints(prev_code, header, 3, out) if not whole else "",   # scan the FULL output: _focus_view cuts the UBSan lines that appear after RESULT
+                _overflow_hints(tested(), header, 3, out) if not whole else "",   # scan the FULL output: _focus_view cuts the UBSan lines that appear after RESULT
                 _failing_contract(o, contract, component) if whole else "",
                 _contract_reg_hints(o, prev_code, header, contract, component),
                 _fail_const_hints(o, prev_code, header, contract, component),

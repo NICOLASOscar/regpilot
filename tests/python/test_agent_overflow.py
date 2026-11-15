@@ -68,3 +68,11 @@ def test_ubsan_column_points_at_operator_and_member_access_survives():
            "cannot be represented in type 'int'\n")
     hint = _overflow_hints(code, "int32_t dig_H4;", 2, out)
     assert "(int64_t)" in hint and "dig_H4" in hint or "(int64_t)(adc << 14)" in hint, hint
+
+
+def test_ubsan_line_that_is_blank_in_the_given_code_does_not_crash():
+    # UBSan numbers the compiled file; a caller holding a shifted copy can land on a blank line
+    code = "int f(int a, int b) {\n\n    return a * b;\n}\n"
+    out = "x.c:2:10: runtime error: signed integer overflow: 28416 * 474547 cannot be represented in type 'int'"
+    hint = _overflow_hints(code, "", 2, out)
+    assert "28416 * 474547" in hint
