@@ -310,11 +310,97 @@ def _const_value(text: str) -> int:
         return 0
 
 
+def _is_binop(line: str, j: int) -> bool:
+    """True if index j of `line` is a binary operator (not unary, not ->, ==, &&, <=, ++...)."""
+    c = line[j]
+    if c not in "+-*/%<>&|^":
+        return False
+    nxt = line[j + 1] if j + 1 < len(line) else ""
+    if (c in "<>=!&|" and nxt == "=") or (c in "+-&|" and nxt == c):
+        return False
+    if c == ">" and j > 0 and line[j - 1] == "-":
+        return False
+    prv = line[:j].rstrip()[-1:]
+    return bool(prv and (prv.isalnum() or prv in ")]}"))
+
+
+def _binop_at_or_after(line: str, col: int) -> int | None:
+    """Index of the binary operator a UBSan column points at, or the first one after it.
+    UBSan reports the operator of the overflowing operation (bme280-20261115-045014
+    attempt 8: .c:35:35 -> the '-' of `... << 14) - ...`, .c:36:52 -> the '*' of
+    `(v >> 15) * (v >> 15)`)."""
+    start = max(0, min(col - 1, len(line) - 1))
+    if _is_binop(line, start):
+        return start
+    depth = 0
+    for j in range(start, len(line)):
+        c = line[j]
+        if c in "([":
+            depth += 1
+        elif c in ")]":
+            depth -= 1
+        elif depth == 0 and _is_binop(line, j):
+            return j
+    return None
+
+
+def _operand_start(line: str, op: int) -> int | None:
+    """Start index of the left operand of the operator at index `op`: scan backwards over a
+    paren-balanced operand (`dev->x.y`, `(a + b)`, `arr[i]` included)."""
+    i = op - 1
+    while i >= 0 and line[i] in " \t":
+        i -= 1
+    depth = 0
+    while i >= 0:
+        c = line[i]
+        if c in ")]":
+            depth += 1
+        elif c in "([":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0:
+            if c.isalnum() or c in "_.":
+                pass
+            elif c == ">" and i > 0 and line[i - 1] == "-":
+                i -= 1          # the -> of a member access
+            else:
+                break
+        i -= 1
+    return i + 1
+
+
+def _widen_line(line: str, col: int) -> str | None:
+    """The line with `(int64_t)` inserted before the left operand of the overflowing
+    operation, so the usual arithmetic conversions evaluate the whole operation in 64
+    bits. None when no operator/operand can be located safely."""
+    op = _binop_at_or_after(line, col)
+    if op is None:
+        return None
+    s = _operand_start(line, op)
+    if s is None or not 0 <= s < op:
+        return None
+    return line[:s] + "(int64_t)" + line[s:]
+
+
+def _clip_stmt(s: str, cap: int = 220) -> str:
+    s = re.sub(r"\s+", " ", s).strip()
+    return s if len(s) <= cap else s[:cap - 3] + "..."
+
+
 def _overflow_hints(code: str, header: str = "", limit: int = 2, test_output: str = "") -> str:
-    """Flag 32-bit products that silently wrap: `x * K` (K >= 2^16) and `x * y` where one
-    operand is a 32-bit variable. UBSan reports only the products that actually overflow at
-    runtime (test_output), and only on lines the tests reach. Small models then re-read the
-    (correct) formula forever instead of widening the type."""
+    """Flag 32-bit operations that silently wrap: UBSan-confirmed ones (it names the exact
+    line, column and overflowing values) and, statically, `x * K` (K >= 2^16) and `x * y`
+    where one operand is a 32-bit variable. UBSan reports only the operations that actually
+    overflow at runtime, on the lines the tests reach; small models then re-read the
+    (correct) formula forever instead of widening the type.
+
+    Every hit quotes the driver's own statement with the exact rewritten line -- an
+    `(int64_t)` cast inserted before the left operand of the flagged operation -- and is
+    marked WRONG_MARK, so _fit_feedback drops it last, not first:
+    bme280-20261115-045014 (mac, qwen3:4b, 6/8, focus_turns=7) received the prose-only hint
+    from attempt 2 to 8 ("cast one operand to int64_t") and still resent the 32-bit
+    humidity formula (UBSan `491520000 - -1859125248` at line 35) unchanged."""
     names = {n.strip() for decl in _DECL32.findall(re.sub(r"//[^\n]*|/\*.*?\*/", "", header + "\n" + code, flags=re.S))
              for n in decl.split(",")}
     lines = code.splitlines()
@@ -326,15 +412,27 @@ def _overflow_hints(code: str, header: str = "", limit: int = 2, test_output: st
             seen.add(no)
             hits.append(f"- line {no}: {text}")
 
-    # confirmed at runtime: UBSan names the exact line and expression
-    for ln, expr in re.findall(r"\.c:(\d+):\d+: runtime error: (?:signed|unsigned) integer overflow: ([^\n]+)",
-                               test_output):
+    def stmt_hit(raw: str, reason: str, col: int | None = None, m: re.Match | None = None) -> str:
+        """The driver's own statement, WRONG_MARK-flagged, with the exact widened rewrite;
+        falls back to the bare reason when no safe rewrite can be built."""
+        if m is not None:
+            pos = next((m.start(g) for g in (1, 4) if m.group(g) is not None), None)
+            fixed = raw[:pos] + "(int64_t)" + raw[pos:] if pos is not None else None
+        else:
+            fixed = _widen_line(raw, col or 1)
+        if fixed and fixed != raw:
+            return f"`{_clip_stmt(raw)}` {WRONG_MARK} -> `{_clip_stmt(fixed)}` ({reason})"
+        return reason
+
+    # confirmed at runtime: UBSan names the exact line, column and expression
+    for ln, col, expr in re.findall(r"\.c:(\d+):(\d+): runtime error: (?:signed|unsigned) integer overflow: ([^\n]+)",
+                                    test_output):
         no = int(ln)
         expr = expr.split(" cannot be represented")[0].strip()
         if 0 < no <= len(lines) and not _WIDE.search(re.sub(r"//.*", "", lines[no - 1])):
-            add(no, f"UBSan caught this at runtime: `{expr}` is evaluated in 32-bit `int` and "
-                    f"overflows. Cast one operand to int64_t/uint64_t (`(int64_t)a * b`), then convert "
-                    f"the result back to the variable's type.")
+            raw = re.sub(r"//.*", "", lines[no - 1])
+            add(no, stmt_hit(raw, f"UBSan: `{expr}` is evaluated in 32-bit `int` and overflows at runtime",
+                             col=int(col)))
     for no, line in enumerate(lines, 1):
         if len(hits) >= limit:
             break
@@ -347,21 +445,21 @@ def _overflow_hints(code: str, header: str = "", limit: int = 2, test_output: st
             base = re.split(r"->|\.", var)[-1]
             if base in names and _const_value(k) >= 1 << 16:
                 bits = 32 + (_const_value(k).bit_length() - 1)
-                add(no, f"`{m.group(0).strip()}`: {var} is a 32-bit integer, so this product is "
-                        f"computed in 32 bits and can need ~{bits} bits: it WRAPS silently before any "
-                        f"division, giving wrong values. Cast one operand to uint64_t first "
-                        f"(`(uint64_t){var} * ...`), then convert the final result back.")
+                add(no, stmt_hit(line, f"`{m.group(0).strip()}`: {var} is a 32-bit integer, so this product is "
+                                      f"computed in 32 bits and can need ~{bits} bits: it WRAPS silently "
+                                      f"before any division, giving wrong values", m=m))
                 continue
         for mv in _MUL_VAR.finditer(line):
             a, b = re.split(r"->|\.", mv.group(1))[-1], re.split(r"->|\.", mv.group(2))[-1]
             if a in names or b in names:
-                add(no, f"`{mv.group(0).strip()}`: variable * variable with a 32-bit operand — the product "
-                        f"is computed in 32 bits and can WRAP silently. Widen one operand "
-                        f"(`(int64_t){mv.group(1)} * {mv.group(2)}`), then cast the result back.")
+                add(no, stmt_hit(line, f"`{mv.group(0).strip()}`: variable * variable with a 32-bit operand "
+                                      f"-- the product is computed in 32 bits and can WRAP silently", m=mv))
                 break
     if not hits:
         return ""
-    return "INTEGER OVERFLOW (your formula may be right; the arithmetic type is too small):\n" + "\n".join(hits) + "\n"
+    return ("INTEGER OVERFLOW (your formula may be right; the arithmetic type is too small):\n" + "\n".join(hits)
+            + "\nCast ONE operand of each flagged operation to int64_t/uint64_t (the -> lines above do exactly "
+              "that), then convert the final result back to the variable's type.\n")
 
 
 def _header_protos(header: Path) -> dict[str, str]:
@@ -3384,7 +3482,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 _layout_hints(o, prev_code, component, cfg),
                 _formula_hints(o, component, cfg, header),
                 _offset_hints(o, prev_code, contract, component),
-                _overflow_hints(prev_code, header, 3, o) if not whole else "",   # focus view cuts the note appended after RESULT
+                _overflow_hints(prev_code, header, 3, out) if not whole else "",   # scan the FULL output: _focus_view cuts the UBSan lines that appear after RESULT
                 _failing_contract(o, contract, component) if whole else "",
                 _contract_reg_hints(o, prev_code, header, contract, component),
                 _fail_const_hints(o, prev_code, header, contract, component),

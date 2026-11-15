@@ -49,3 +49,22 @@ def test_ubsan_runtime_overflow_line_is_quoted():
 def test_widened_var_product_is_not_flagged():
     code = "int64_t f(int32_t a, int32_t b) { return (int64_t)a * b; }\n"
     assert _overflow_hints(code) == ""
+
+
+def test_ubsan_hint_quotes_driver_line_with_widened_rewrite():
+    from regpilot.agent import WRONG_MARK
+    code = "int f(int32_t a, int32_t b) {\n    return a * b;\n}\n"
+    out = "bme280.c:2:12: runtime error: signed integer overflow: 26735 * 968083 cannot be represented in type 'int'\n"
+    hint = _overflow_hints(code, "", 2, out)
+    assert WRONG_MARK in hint, hint                       # survives _fit_feedback (dropped last, not first)
+    assert "return a * b;" in hint                        # quotes the driver's own statement
+    assert "(int64_t)a * b" in hint                       # exact rewrite: widen the left operand
+    assert "26735 * 968083" in hint
+
+
+def test_ubsan_column_points_at_operator_and_member_access_survives():
+    code = "int h(struct dev *d, int adc) {\n    return (adc << 14) - (d->calib.dig_H4 << 20);\n}\n"
+    out = ("bme280.c:2:33: runtime error: signed integer overflow: 491520000 - -1859125248 "
+           "cannot be represented in type 'int'\n")
+    hint = _overflow_hints(code, "int32_t dig_H4;", 2, out)
+    assert "(int64_t)" in hint and "dig_H4" in hint or "(int64_t)(adc << 14)" in hint, hint
