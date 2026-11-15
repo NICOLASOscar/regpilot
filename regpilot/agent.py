@@ -1819,12 +1819,26 @@ def _bounds_hints(test_output: str, code: str) -> str:
 
 def _clip(out: str, limit: int) -> str:
     """out cut to limit chars, keeping its RESULT summary line: long failure lists used to
-    cut it off, so the attempt was ranked and reported as unfinished."""
+    cut it off, so the attempt was ranked and reported as unfinished.
+
+    Every test's [PASS]/[FAIL] line and the first failed check of each test function are
+    kept too (_digest_test_output); only further checks are left out. A cut at the first
+    `limit` chars hid the tests after the first long failure list: in mac
+    bme280-20261115-091205 the outputs of attempts 2-6 stopped inside the calibration and
+    measurement checks, `[FAIL] read_compensation` was never in them, so _focus_view could
+    not pick bme280_read before attempt 7 and it got a single fix turn (the 8th attempt
+    wrote the datasheet formulas at once and only mis-assembled the raw bytes: 7/8)."""
     if len(out) <= limit:
         return out
     m = re.search(r"^RESULT .*$", out, re.M)
     if not m or m.end() <= limit:
         return out[:limit]
+    tests = out[:m.end()]
+    # _digest_test_output does not count its "[...]" markers: at most one per verdict line
+    markers = 8 * (len(_verdict_lines(tests.split("\n"))) + 1)
+    digest = _digest_test_output(tests, limit - markers)
+    if len(digest) <= limit:
+        return digest
     return out[:max(0, limit - len(m.group(0)) - 7)].rsplit("\n", 1)[0] + "\n[...]\n" + m.group(0)
 
 

@@ -68,3 +68,25 @@ def test_first_crash_is_fixed_in_place_second_rolls_back():
     assert not _rolls_back(crash, best, 1)      # model sees its code and the crashing line
     assert _rolls_back(crash, best, 2)          # crash after a compile error or another crash
     assert _rolls_back(HANG, best, 1)           # a hang names no statement: still discarded
+
+
+def test_clip_keeps_every_test_status_line_and_a_check_of_each_failing_test():
+    # mac bme280-20261115-091205: the cut hid `[FAIL] read_compensation` for 5 attempts,
+    # so the one-function turns never went to the read function
+    from regpilot.agent import _clip, _focus_view
+    long = ("[PASS] init_ok\n"
+            + "".join(f"  FAIL test_calibration_words:{i}: word {i} got 1 want 2 {'x' * 60}\n" for i in range(30))
+            + "[FAIL] calibration_words\n[PASS] soft_reset\n"
+            + "".join(f"  FAIL check_measurement:{i}: value {i} got 1 want 2 {'x' * 60}\n" for i in range(30))
+            + "[FAIL] read_compensation\n  FAIL test_read_uses_burst:171: one burst\n[FAIL] read_uses_burst\n"
+            + "RESULT 2/5 tests passed (10/71 checks)\nbme.c:15:66: runtime error: signed integer overflow")
+    out = _clip(long, 1200)
+    assert len(out) <= 1200 and out.endswith("RESULT 2/5 tests passed (10/71 checks)")
+    for line in ("[PASS] init_ok", "[FAIL] calibration_words", "[PASS] soft_reset",
+                 "[FAIL] read_compensation", "[FAIL] read_uses_burst",
+                 "FAIL check_measurement:0:", "FAIL test_read_uses_burst:171:",
+                 "FAIL test_calibration_words:5:"):
+        assert line in out, line
+    assert "check_measurement:29:" not in out and "[..." in out
+    contract = {"init": "", "soft_reset": "", "read": ""}
+    assert _focus_view(out, contract, {"init": 1})[0] == "read"
