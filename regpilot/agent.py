@@ -3137,7 +3137,11 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         fixed = (len(SYSTEM) + len(_task_prompt(component, header, hal, contract, 2))
                  + len(f"```c\n{prev_code}```") + FOCUS_MARGIN_CHARS)
         room = lambda tokens: _prompt_budget(cfg.num_ctx, sent_chars, sent_tokens, tokens) - fixed
-        view = _focus_view(out, contract) if len(feedback) > room(answer_tokens) else None
+        # Force focus if even minimal feedback won't fit with a whole-file answer:
+        # the minimal prompt (system + task_level2 + driver) + whole-file answer > num_ctx.
+        min_feedback_chars = 500  # minimum useful feedback (test verdicts)
+        whole_file_fits = room(answer_tokens) >= min_feedback_chars
+        view = _focus_view(out, contract) if (not whole_file_fits or len(feedback) > room(answer_tokens)) else None
         target = _func_defs(prev_code).get(f"{component}_{view[0]}") if view else None
         if target:
             ask = _focus_request(view[1], contract, component, view[0])
