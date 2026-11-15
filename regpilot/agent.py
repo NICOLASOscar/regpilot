@@ -1808,14 +1808,22 @@ def _short_read_hints(test_output: str, code: str, component: str, header: str =
 
     qwen3:4b read every 16-bit BME280 trimming word as rd(addr, reg, (uint8_t *)&word) and the
     8 data registers as rd(addr, reg, buf8): the helper reads ONE register, so only the low byte
-    was filled (got 69, want 28485 = 0x6F45) and the 'one burst' check failed, for 8 attempts."""
+    was filled (got 69, want 28485 = 0x6F45) and the 'one burst' check failed, for 8 attempts.
+
+    A read into a local array also gets the exact call that fills what the driver uses of it
+    (same arguments + the count of bytes indexed before the buffer is read again):
+    bme280-20261115-013255 (mac) was told "make ONE call hal_i2c_read(dev_addr, first_reg,
+    buf, N)" at all 7 fix turns and answered each time with rd(addr, reg, buf) into buf[26],
+    buf2[9], buf3[7] (dig_T got 17664 = 0x4500 five times): it resized the arrays, never
+    changed the call."""
     if "FAIL" not in test_output or test_output.startswith("COMPILATION FAILED"):
         return ""
     no_attr = lambda c: re.sub(r"__attribute__\s*\(\(.*?\)\)\s*", "", c)
     code = no_attr(code)
     src = no_attr(_inject_helpers(code, component))
-    # 1-byte readers: function name -> (buffer parameter index, parameter count, HAL function)
-    readers: dict[str, tuple[int, int, str]] = {}
+    # 1-byte readers: function name -> (buffer parameter index, parameter count, HAL function,
+    # thin: it passes its own parameters in order, so reader(args) == HAL(args, 1))
+    readers: dict[str, tuple[int, int, str, bool]] = {}
     for name, body in _func_defs(src).items():
         head = body.split("{", 1)[0]
         params = [re.findall(r"\w+", x)[-1] for x in head[head.find("(") + 1:].split(",")
@@ -1824,13 +1832,14 @@ def _short_read_hints(test_output: str, code: str, component: str, header: str =
             a = _c_args(body, c.end())
             buf = re.sub(r"^\([\w\s]+\*\s*\)\s*", "", a[-2]) if a and len(a) >= 3 else ""
             if a and len(a) >= 3 and a[-1] == "1" and buf in params:
-                readers[name] = (params.index(buf), len(params), c.group(1))
-    hal = next((h for _, _, h in readers.values()), "hal_spi_read" if BUS.get(component) == "SPI"
+                readers[name] = (params.index(buf), len(params), c.group(1), a[:-2] + [buf] == params)
+    hal = next((r[2] for r in readers.values()), "hal_spi_read" if BUS.get(component) == "SPI"
                else "hal_i2c_read")
     hits, arr_hits = [], []   # whole-buffer reads first: they also break 'one burst' checks
     for fname, body in _func_defs(code).items():
         arrays = {n: int(v, 0) for n, v in re.findall(
             r"\b(?:u?int8_t|(?:unsigned\s+)?char)\s+(\w+)\s*\[\s*(0x[0-9A-Fa-f]+|\d+)\s*\]", body)}
+        # calls: (call text, buffer, offset in body, the HAL call without its length or "")
         calls, multi = [], set()   # multi: buffers also filled by a multi-byte or offset read
         for c in re.finditer(r"\b(\w+)\s*(?=\()", body):
             name, a = c.group(1), _c_args(body, c.end())
@@ -1838,16 +1847,18 @@ def _short_read_hints(test_output: str, code: str, component: str, header: str =
                 continue
             if name in readers and readers[name][1] == len(a):
                 buf = a[readers[name][0]]
+                wide = f"{readers[name][2]}({', '.join(a)}, " if readers[name][3] else ""
             elif name.startswith("hal_") and name.endswith("_read") and len(a) >= 3:
                 buf = a[-2]
                 if a[-1] != "1":
                     multi.add(buf)
                     continue
+                wide = f"{name}({', '.join(a[:-1])}, "
             else:
                 continue
             multi.update(x for t in re.findall(r"&\s*(\w+)\s*\[\s*[^0\s]|\b(\w+)\s*\+", buf) for x in t if x)
-            calls.append((f"{name}({', '.join(a)})", buf))
-        for call, buf in calls:
+            calls.append((f"{name}({', '.join(a)})", buf, c.start(), wide))
+        for call, buf, pos, wide in calls:
             m = re.fullmatch(r"\(\s*(?:const\s+)?(?:uint8_t|unsigned\s+char|char)\s*\*\s*\)\s*&\s*\(?([\w.\->]+)\)?", buf)
             if m:
                 var = re.findall(r"\w+", m.group(1))[-1]
@@ -1858,8 +1869,15 @@ def _short_read_hints(test_output: str, code: str, component: str, header: str =
                                 + "; only its first byte is read.")
             elif arrays.get(buf, 1) > 1 and buf not in multi:
                 rest = f"{buf}[1]" if arrays[buf] == 2 else f"{buf}[1..{arrays[buf] - 1}]"
+                # bytes of buf the driver indexes before its next read into the same buffer
+                end = min((p for _, b, p, _ in calls if b == buf and p > pos), default=len(body))
+                used = [int(i, 0) for i in re.findall(
+                    rf"\b{re.escape(buf)}\s*\[\s*(0[xX][0-9A-Fa-f]+|\d+)\s*\]", body[pos:end])]
+                n = min(max(used) + 1, arrays[buf]) if used else arrays[buf]
                 arr_hits.append(f"- `{call}`: {buf} has {arrays[buf]} bytes; only {buf}[0] is read, "
-                                f"{rest} keep garbage.")
+                                f"{rest} keep garbage."
+                                + (f" Replace it by `{wide}{n})` (fills {buf}[0..{n - 1}])."
+                                   if wide and n > 1 else ""))
     hits = list(dict.fromkeys(arr_hits + hits))
     if not hits:
         return ""

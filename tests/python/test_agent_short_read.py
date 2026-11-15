@@ -64,3 +64,40 @@ int foo_get(foo_dev_t *dev) {
     assert "hal_spi_read(first_reg, buf, N)" in h and "f is 4 bytes wide" in h
     assert _short_read_hints("RESULT 2/2 tests passed", code, "sx1272") == ""
     assert _short_read_hints("COMPILATION FAILED:\nx.c:1: error", code, "sx1272") == ""
+
+
+def test_array_read_gets_the_exact_block_call_for_the_bytes_it_uses():
+    # per call: same arguments + the number of bytes indexed before the buffer is refilled
+    code = """#include "foo.h"
+int foo_init(foo_dev_t *dev) {
+    uint8_t buf[26];
+    uint8_t one[4];
+    if (rd(dev->addr, 0x88, buf) != 0) return -1;
+    dev->calib.dig_T1 = (buf[0] << 8) | buf[1];
+    if (rd(dev->addr, 0x8A, buf) != 0) return -1;
+    dev->calib.dig_T2 = buf[0] | buf[1] | buf[0x1F];
+    if (hal_i2c_read(dev->addr, 0xA1, one, 1) != 0) return -1;
+    dev->calib.dig_H1 = one[0];
+    return 0;
+}
+"""
+    lines = [l for l in _short_read_hints(FAIL, code, "bme280", HEADER).splitlines()
+             if l.startswith("- ")]
+    assert "Replace it by `hal_i2c_read(dev->addr, 0x88, buf, 2)`" in lines[0]
+    assert "buf[0..1]" in lines[0]
+    assert "`hal_i2c_read(dev->addr, 0x8A, buf, 26)`" in lines[1]   # capped at the array size
+    assert "one has 4 bytes" in lines[2] and "Replace" not in lines[2]   # only one[0] is used
+
+
+def test_no_replacement_through_a_reader_that_reorders_its_arguments():
+    code = """#include "foo.h"
+static int get(uint8_t *v, uint8_t reg) { return hal_spi_read(reg, v, 1); }
+int foo_read(foo_dev_t *dev, foo_data_t *out) {
+    uint8_t raw[3];
+    if (get(raw, 0x06) != 0) return -1;
+    out->t = raw[0] | raw[2];
+    return 0;
+}
+"""
+    h = _short_read_hints(FAIL, code, "sx1272")
+    assert "raw has 3 bytes" in h and "Replace" not in h
