@@ -2356,6 +2356,7 @@ def _buffer_spans(var: str, slot: dict[int, int]) -> str:
     return ", ".join(f"{var}[{rng(a, b, '{}')}] = " + rng(slot[a], slot[b], "0x{:02X}") for a, b in runs)
 
 
+_MAP_EXPLAINED = 3   # wrong-register notes of _index_map_hints written out in full
 _BUF_REF = re.compile(r"\b(\w+)\b(?:\s*\[\s*([^\[\]]+?)\s*\])?")
 
 
@@ -2383,7 +2384,7 @@ def _index_map_hints(code: str, rows: list, component: str) -> str:
     consts = _reg_consts(code, component)
     want = {f: {int(a, 16) for a in re.findall(r"0x([0-9A-Fa-f]{2})", a0)} for a0, f, _, _ in rows}
     layout = {f: (a0, bits, t) for a0, f, bits, t in rows}
-    notes = []
+    notes, explained = [], 0   # explained: wrong-register notes written out in full so far
     for body in _func_defs(code).values():
         for m in _FIELD_SET.finditer(body):
             field, rhs = m.groups()
@@ -2428,8 +2429,14 @@ def _index_map_hints(code: str, rows: list, component: str) -> str:
             lay = _layout_parts(layout[field])
             fix = (f" Write: {field} = {_field_expr(lay, layout[field][2], held)};"
                    if lay and {r for r, *_ in lay} == set(held) else "")
-            notes.append(f"- {field} = {' '.join(rhs.split())[:90]}; uses {'; '.join(parts)} "
-                         f"(your reads: {spans}). The table puts {field} at "
+            said = f"- {field} = {' '.join(rhs.split())[:90]}; uses {'; '.join(parts)}"
+            if fix and explained >= _MAP_EXPLAINED:
+                # same finding, same fix as the notes above: only what differs, so that EVERY
+                # wrong statement gets its line (see the return below)
+                notes.append(f"{said}, the table puts it at {', '.join(home)}.{fix}")
+                continue
+            explained += 1
+            notes.append(f"{said} (your reads: {spans}). The table puts {field} at "
                          + " / ".join(f"0x{a:02X}" for a in sorted(want[field]))
                          + f"; in your buffers: {', '.join(home)}.{fix}")
     if not notes:
@@ -2438,9 +2445,13 @@ def _index_map_hints(code: str, rows: list, component: str) -> str:
     # section last. Unmarked it went first as plain prose: replayed on mac
     # bme280-20261113-232148 attempts 3 and 7 (11k chars of feedback for a 6.7k budget), the
     # map was omitted both times and the model never saw which bytes its words were built from.
+    # No cap on the notes (at most one per assignment of a table field): the first 12 only
+    # were listed, and mac bme280-20261115-112420 attempt 5 had 15 wrong statements. The
+    # model applied the 12 `Write:` lines verbatim at attempt 6; dig_H4/H5/H6, the 3 left
+    # out, were first shown after attempt 7 and mistyped at attempt 8, the last one (6/8).
     return ("YOUR BYTE -> REGISTER MAP (from your own read calls; buf[k] holds register start + k). "
             f"Each statement below is in your driver {WRONG_MARK}:\n"
-            + "\n".join(dict.fromkeys(notes[:12]))
+            + "\n".join(dict.fromkeys(notes))
             + "\nFix each listed field so it uses exactly the bytes of the table's registers.\n")
 
 

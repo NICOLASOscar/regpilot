@@ -193,3 +193,24 @@ def test_index_map_gives_the_rewrite_when_the_wrong_bytes_are_used():
     short = code.replace("0x88, b, 26", "0x88, b, 7").replace("  hal_i2c_read(dev->addr, 0xA1, &h, 1);\n", "")
     h = _index_map_hints(short, rows, "")
     assert "0x8F = not fetched by any of your reads" in h and "Write: dig_P1" not in h
+
+
+def test_index_map_lists_every_wrong_statement():
+    # bme280-20261115-112420 (mac): 15 wrong statements, the first 12 listed and fixed at
+    # once, the last 3 never shown before the final attempt. All are listed; after the
+    # first notes the same finding is said in fewer words, the rewrite kept.
+    from regpilot.agent import _MAP_EXPLAINED, _index_map_hints
+    n = 16
+    rows = [(f"0x{0x88 + 2 * i:02X} / 0x{0x89 + 2 * i:02X}", f"dig_W{i}", "[7:0] / [15:8]",
+             "signed short") for i in range(n)]
+    code = ("int f(dev_t *dev) {\n  uint8_t b[40];\n  hal_i2c_read(dev->addr, 0x88, b, 40);\n"
+            + "".join(f"  dev->calib.dig_W{i} = (int16_t)(b[{2 * i + 1}] | (b[{2 * i + 2}] << 8));\n"
+                      for i in range(n))
+            + "  return 0;\n}\n")
+    h = _index_map_hints(code, rows, "")
+    for i in range(n):
+        assert f"Write: dig_W{i} = (int16_t)((b[{2 * i + 1}] << 8) | b[{2 * i}]);" in h
+    assert h.count("(your reads: b = 0x88..0xAF)") == _MAP_EXPLAINED
+    last = next(l for l in h.split("\n") if l.startswith(f"- dig_W{n - 1} "))
+    assert "uses b[31] = register 0xA7; b[32] = register 0xA8" in last
+    assert "the table puts it at 0xA6 = b[30], 0xA7 = b[31]." in last
