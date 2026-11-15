@@ -2735,8 +2735,144 @@ def _c_listing(text: str, header: str) -> str:
     return "\n".join(out)
 
 
-def _formula_hints(test_output: str, component: str, cfg: Config | None, header: str = "") -> str:
-    """When computed physical values are wrong, quote the datasheet page with the reference formulas.
+_C_CAST = r"\(\s*((?:unsigned\s+|signed\s+)?(?:u?int\d+_t|int|long(?:\s+long)?|short|char))\s*\)"
+_C_TOKEN = re.compile(_C_CAST + r"|([A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*)"
+                      r"|(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*"
+                      r"|(<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^~!<>?:()])|(\S)")
+_C_PREC = {"*": 10, "/": 10, "%": 10, "+": 9, "-": 9, "<<": 8, ">>": 8, "<": 7, ">": 7, "<=": 7,
+           ">=": 7, "==": 6, "!=": 6, "&": 5, "^": 4, "|": 3, "&&": 2, "||": 1}
+_C_STMT = re.compile(r"(?<![\w>.\]])([A-Za-z_]\w*(?:(?:->|\.)\w+)*)\s*=(?!=)\s*([^;{}]*);")
+
+
+def _canon_expr(expr: str, fields: set[str]) -> str:
+    """A C integer expression in a form that only depends on what it computes: fully
+    parenthesised by operator precedence (redundant parentheses and spacing vanish, a moved
+    one does not), header struct fields kept by name however they are reached, every other
+    identifier -> `v` (a renamed local is not a difference), a 32-bit cast of a literal
+    dropped. An expression this small parser does not cover (calls, indexing) is returned
+    with its whitespace removed."""
+    toks = [m.groups() for m in _C_TOKEN.finditer(expr)]
+    pos = 0
+
+    def peek() -> str:
+        return toks[pos][3] or "" if pos < len(toks) else ""
+
+    def unary() -> str:
+        nonlocal pos
+        if pos >= len(toks):
+            raise ValueError(expr)
+        cast, ident, num, op, other = toks[pos]
+        pos += 1
+        if cast:
+            x = unary()
+            return x if cast == "int32_t" and x.isdigit() else f"({' '.join(cast.split())}){x}"
+        if ident:
+            last = re.split(r"->|\.", ident)[-1].strip()
+            return last if last in fields else "v"
+        if num:
+            return str(int(num, 0))
+        if op in ("-", "+", "~", "!"):
+            return op + unary()
+        if op == "(":
+            x = ternary()
+            if peek() != ")":
+                raise ValueError(expr)
+            pos += 1
+            return x
+        raise ValueError(expr)
+
+    def binary(min_prec: int) -> str:
+        nonlocal pos
+        left = unary()
+        while _C_PREC.get(peek(), 0) >= min_prec:
+            op = peek()
+            pos += 1
+            left = f"({left}{op}{binary(_C_PREC[op] + 1)})"
+        return left
+
+    def ternary() -> str:
+        nonlocal pos
+        cond = binary(1)
+        if peek() != "?":
+            return cond
+        pos += 1
+        yes = ternary()
+        if peek() != ":":
+            raise ValueError(expr)
+        pos += 1
+        return f"({cond}?{yes}:{ternary()})"
+
+    try:
+        out = ternary()
+        if pos == len(toks):
+            return out
+    except ValueError:
+        pass
+    return re.sub(r"\s+", "", expr)
+
+
+def _canon_stmts(code: str, fields: set[str]) -> list[tuple[str, str]]:
+    """(canonical form, source text) of each `x = expr;` statement of code, in order."""
+    return [(_canon_expr(m.group(1), fields) + "=" + _canon_expr(m.group(2), fields),
+             " ".join(m.group(0).split())) for m in _C_STMT.finditer(code)]
+
+
+def _listing_functions(listing: str) -> list[tuple[str | None, str]]:
+    """A _c_listing text cut into (function name, its lines with the comments above it)."""
+    chunks: list[list[str]] = [[]]
+    head = lambda l: bool(_FN_HEAD.match(l)) and l.endswith("{")
+    for line in listing.split("\n"):
+        cur = chunks[-1]
+        if (line.startswith("//") or head(line)) and any(head(l) for l in cur) \
+                and not cur[-1].startswith("//"):
+            chunks.append([])
+        chunks[-1].append(line)
+    return [(next((_FN_HEAD.match(l).group(2) for l in c if head(l)), None), "\n".join(c))
+            for c in chunks]
+
+
+def _listing_diff(listing: str, code: str, header: str) -> tuple[list[str], str] | None:
+    """Compare the driver with the datasheet reference code, function by function, on their
+    assignment statements (_canon_stmts). Returns (one line per statement of a function the
+    driver follows for at least half of its statements but changed, the listing of the
+    functions it does not follow); None if it follows none, i.e. the full listing is needed.
+
+    mac bme280-20261115-105645 (qwen3:4b, 7/8, 41/43 checks): given the full listing after
+    attempt 4, the model retyped the humidity function with its 430-char statement split
+    into four steps, a parenthesis lost on the way (`- ((int32_t)dig_H4) << 20`). The
+    temperature and pressure code was right, and until attempt 8 no feedback said which
+    statement differed from the datasheet: the next read turn had no room for the listing,
+    and INTEGER OVERFLOW offered casts for the four wrong steps."""
+    fields = set(_struct_paths(header)[0])
+    mine = _canon_stmts(code, fields)
+    bullets, rest, followed = [], [], 0
+    for name, text in _listing_functions(listing):
+        ref = _canon_stmts("\n".join(l for l in text.split("\n") if not l.startswith("//")), fields)
+        ops = difflib.SequenceMatcher(None, [c for c, _ in ref], [c for c, _ in mine],
+                                      autojunk=False).get_opcodes()
+        same = sum(i2 - i1 for tag, i1, i2, _, _ in ops if tag == "equal")
+        if not name or not ref or same * 2 < len(ref):
+            rest.append(text)
+            continue
+        followed += 1
+        for tag, i1, i2, j1, j2 in ops:
+            if tag not in ("replace", "delete"):
+                continue
+            theirs = " ".join(f"`{src}`" for _, src in ref[i1:i2])
+            n = "ONE statement" if i2 - i1 == 1 else f"{i2 - i1} statements"
+            if tag == "replace" and 0 < i1 and i2 < len(ref) and j2 - j1 <= 4:
+                yours = " ".join(f"`{_clip_stmt(src, 120)}`" for _, src in mine[j1:j2])
+                bullets.append(f"- in {name}: {yours} {WRONG_MARK} -> the datasheet has {n} there: {theirs}")
+            else:
+                after = f" (it comes after `{_clip_stmt(ref[i1 - 1][1], 80)}`)" if i1 else ""
+                bullets.append(f"- in {name}: your code lacks {n} of the datasheet{after}: {theirs}")
+    return (bullets, "\n".join(rest)) if followed else None
+
+
+def _formula_hints(test_output: str, component: str, cfg: Config | None, header: str = "",
+                   code: str = "") -> str:
+    """When computed physical values are wrong, quote the datasheet page with the reference formulas;
+    for the functions the driver (`code`) already follows, only the statements it changed (_listing_diff).
 
     Generic: picks the page whose section title mentions formulas/compensation/conversion and whose
     text contains the most failing quantity names; quoted verbatim with its page number."""
@@ -2770,7 +2906,30 @@ def _formula_hints(test_output: str, component: str, cfg: Config | None, header:
         if not re.match(r"\s*\d+(?:\.\d+)*\.?\s+[A-Z]", nxt):
             text += "\n" + nxt.strip()
     text = text.replace("\u2013", "-").replace("\u2212", "-").replace("\u2019", "'")
-    code = _c_listing(text, header) if header else ""
+    listing = _c_listing(text, header) if header else ""
+    where = f"[{component} p. {best['number']} - {best['section']}]"
+    diff = _listing_diff(listing, code, header) if listing and code else None
+    if diff:
+        changed, missing = diff
+        out = "REFERENCE FORMULAS: your computed values are wrong. "
+        if changed:
+            out += (f"Your code follows the datasheet code {where} EXCEPT for the statements below, "
+                    "and each of them changes the result. Put the datasheet statement back exactly "
+                    "as written, as ONE statement (do not split it into steps, do not move or drop "
+                    "a parenthesis or a cast; only your own variable names may differ):\n"
+                    + "\n".join(changed) + "\n")
+        elif not missing:
+            out += (f"The assignments of your conversion code match the datasheet code {where}: "
+                    "keep them. Check what is around them: the raw values and calibration fields "
+                    "they are given, the types of their variables, and the order in which they "
+                    "are called (a value one function stores is read by the next ones).\n")
+        if missing:
+            out += (f"Your code does not follow these datasheet functions {where}: paste them "
+                    "EXACTLY as written (in place of your own version of them, if any) and call "
+                    "them from your read function on the raw values.\n"
+                    "```c\n" + missing[:4000] + "\n```\n")
+        return out
+    code = listing
     if code:
         return ("REFERENCE FORMULAS: your computed values are wrong. Below is the datasheet code "
                 f"[{component} p. {best['number']} - {best['section']}], already converted to your "
@@ -3442,7 +3601,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                                           _register_coverage_hints(prev_out, prev_code, header).rstrip(),
                                           _raw_data_hints(prev_out, prev_code, component, cfg).rstrip(),
                                           _layout_hints(prev_out, prev_code, component, cfg).rstrip(),
-                                          _formula_hints(prev_out, component, cfg, header).rstrip(),
+                                          _formula_hints(prev_out, component, cfg, header, prev_code).rstrip(),
                                           _offset_hints(prev_out, prev_code, contract,
                                                         component).rstrip(),
                                           _overflow_hints(tested(), header, 3, prev_out).rstrip()) if h)
@@ -3552,7 +3711,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 _register_coverage_hints(o, own_code, header),
                 _raw_data_hints(o, prev_code, component, cfg),
                 _layout_hints(o, prev_code, component, cfg),
-                _formula_hints(o, component, cfg, header),
+                _formula_hints(o, component, cfg, header, prev_code),
                 _offset_hints(o, prev_code, contract, component),
                 _overflow_hints(tested(), header, 3, out) if not whole else "",   # scan the FULL output: _focus_view cuts the UBSan lines that appear after RESULT
                 _failing_contract(o, contract, component) if whole else "",
