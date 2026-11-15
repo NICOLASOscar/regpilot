@@ -3135,20 +3135,32 @@ def _focus_view(test_output: str, contract: dict[str, str],
     return target, "\n".join(out)
 
 
-def _focus_code(code: str, contract: dict[str, str], component: str, fn: str) -> str:
+FOCUS_STUB = "/* {}(): unchanged, kept by the harness (not shown) */"
+
+
+def _focus_code(code: str, contract: dict[str, str], component: str, fn: str,
+                stub: str = "") -> str:
     """The driver without the definitions of the API functions other than `fn` (short name):
-    what a one-function turn can change -- `fn` and the static helpers.
+    what a one-function turn can change -- `fn` and the static helpers. Each definition left
+    out is replaced by `stub` formatted with its function name (FOCUS_STUB: the driver as
+    shown to the model in that turn; default: nothing).
 
     Hints that scan the whole driver filled a one-function turn with the statements of
     functions the model was told to leave alone: bme280-20261115-094555 (mac, qwen3:4b, 6/8)
     asked for bme280_read at attempts 4 and 6 with 1.4k chars of ONE-BYTE READS about the
     rd() calls of bme280_init in front, so REFERENCE FORMULAS was 'omitted to fit the
-    context window' both times and the model resent an invented compensation formula."""
+    context window' both times and the model resent an invented compensation formula.
+
+    The history of such a turn showed the whole driver too: bme280-20261115-101056 (mac,
+    qwen3:4b, 6/8) carried 3.2-3.5k chars of functions the model was told to leave alone at
+    each bme280_read turn (attempts 4, 6, 8), which left 4.3-5.7k of room for 6.8-7.0k of
+    feedback, and the 2.9k REFERENCE FORMULAS listing was the section omitted all three
+    times while the cast advice on the invented formula (INTEGER OVERFLOW) was kept."""
     defs = _func_defs(code)
     for name in contract:
         body = defs.get(f"{component}_{name}")
         if body and name != fn:
-            code = code.replace(body, "")
+            code = code.replace(body, stub.format(f"{component}_{name}"))
     return code
 
 
@@ -3574,9 +3586,13 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         if target:
             ask = _focus_request(view[1], contract, component, view[0])
             tokens = int(len(target) / MIN_CHARS_PER_TOKEN)
-            if len(head(view[1])) + len(ask) <= room(tokens):   # else even this cannot fit
-                feedback = _focus_feedback(head(view[1]), hints(view[1], view[0]), ask, room(tokens))
-                entry["content"] = f"```c\n{prev_code.rstrip()}\n```"
+            # the history shows the function to fix and the static helpers; the other API
+            # functions are one line each (FOCUS_STUB) and their room goes to the hints
+            shown = _focus_code(prev_code, contract, component, view[0], FOCUS_STUB)
+            focus_room = room(tokens) + len(prev_code) - len(shown)
+            if len(head(view[1])) + len(ask) <= focus_room:   # else even this cannot fit
+                feedback = _focus_feedback(head(view[1]), hints(view[1], view[0]), ask, focus_room)
+                entry["content"] = f"```c\n{shown.rstrip()}\n```"
                 focused, focus_tokens, budget = True, tokens, 0
                 focus_turns[view[0]] = focus_turns.get(view[0], 0) + 1
                 res.tool_calls["focus_turns"] = res.tool_calls.get("focus_turns", 0) + 1

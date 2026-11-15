@@ -105,3 +105,19 @@ def test_focus_code_keeps_only_the_focused_api_function_and_helpers():
     assert "0x10" in _short_read_hints(out, code, "foo")
     assert _short_read_hints(out, own, "foo") == ""
     assert "0x10" in _short_read_hints(out, _focus_code(code, contract, "foo", "init"), "foo")
+
+
+def test_focus_code_stub_names_each_function_left_out():
+    # bme280-20261115-101056: the history of a one-function turn showed the whole driver,
+    # and the reference formulas no longer fit beside it
+    from regpilot.agent import FOCUS_STUB, _focus_code, _func_defs, _strip_comments
+    code = ("static int helper(int x) { return x + 1; }\n"
+            "int foo_init(foo_dev_t *dev) {\n    dev->x = helper(1);\n    return 0;\n}\n"
+            "int foo_read(foo_dev_t *dev, int32_t *out) {\n    *out = dev->x;\n    return 0;\n}\n")
+    contract = {"init": "set up", "read": "read the value"}
+    shown = _focus_code(code, contract, "foo", "read", FOCUS_STUB)
+    assert FOCUS_STUB.format("foo_init") in shown and "dev->x = helper(1)" not in shown
+    assert "*out = dev->x;" in shown and "static int helper" in shown
+    assert len(shown) < len(code)
+    # a stub is a comment, never a definition the model could send back in place of the code
+    assert set(_func_defs(_strip_comments(shown))) == {"helper", "foo_read"}
