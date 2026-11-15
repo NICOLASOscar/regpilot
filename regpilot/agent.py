@@ -1125,6 +1125,69 @@ def _unknown_consts(code: str, header: str) -> list[str]:
     return sorted(n for n in used - known if not _STD_CAPS.match(n) and not n.endswith("_H"))
 
 
+_MEMBER_USE = re.compile(r"(?<=[\w)\]])(?:->|\.)\s*([A-Za-z_]\w*)")
+
+
+def _struct_member_names(text: str) -> set[str]:
+    """Field names of every struct in a header/code text (typedef or tagged form)."""
+    txt = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    txt = re.sub(r"//[^\n]*", "", txt)
+    names = set()
+    for body in re.findall(r"(?:typedef\s+)?struct\s*\w*\s*\{([^{}]*)\}", txt):
+        for stmt in body.split(";"):
+            for i, d in enumerate(re.sub(r"\[[^\]]*\]|:\s*\d+", "", stmt).split(",")):
+                w = re.findall(r"\w+", d)
+                if w and (i or len(w) > 1):
+                    names.add(w[-1])
+    return names
+
+
+def _unknown_members(code: str, header: str, hal: str) -> list[str]:
+    """Member names used via `->` / `.` that no struct in the specs/hal headers (nor the
+    driver code itself) declares AND that resemble a real member (a typo like dev->i2c6_addr).
+    Caught before the compile so a typo does not burn an attempt:
+    bme280-20261115-031331 attempt 8 died on `has no member named 'i2c6_addr'`."""
+    body = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
+    body = re.sub(r"//[^\n]*", "", body)
+    body = re.sub(r'"(?:\\.|[^"\\])*"', '""', body)
+    known = (_struct_member_names(header) | _struct_member_names(hal)
+             | _struct_member_names(body))
+    known |= set(re.findall(r"#\s*define\s+(\w+)", body))
+    known |= set(re.findall(r"\b([A-Z]\w*)\s*(?:=|,|\})", body))     # enum members
+    used = set(_MEMBER_USE.findall(body))
+    return sorted(n for n in used - known if not n.isupper()
+                  and difflib.get_close_matches(n, sorted(known), n=1, cutoff=0.6))
+
+
+def _sure_member_renames(names: list[str], known: set[str]) -> dict[str, str]:
+    """Only exact normalized matches are renamed silently (i2cAddr -> i2c_addr); a digit
+    typo (i2c6_addr) is reported to the model instead, like _sure_renames for constants."""
+    by_norm: dict[str, str] = {}
+    for k in sorted(known):
+        by_norm.setdefault(k.lower().replace("_", ""), k)
+    return {n: by_norm[norm] for n in names
+            if (norm := n.lower().replace("_", "")) in by_norm
+            and by_norm[norm] != n and not n.isupper()}
+
+
+def _member_guard_lines(names: list[str], header: str, hal: str) -> list[str]:
+    """Explain unknown members from the headers themselves: each unknown name with its
+    closest real members, then every struct and the members it really declares."""
+    known = sorted(_struct_member_names(header) | _struct_member_names(hal))
+    lines = []
+    for n in names:
+        close = difflib.get_close_matches(n, known, n=3, cutoff=0.6)
+        lines.append(f"  {n} -> not declared by any struct; closest: {', '.join(close) if close else '(none)'}")
+    txt = re.sub(r"/\*.*?\*/", "", header, flags=re.S)
+    types = {m.group(1) for m in re.finditer(r"\}\s*(\w+)\s*;", txt)}
+    types |= {m.group(1) for m in re.finditer(r"\bstruct\s+(\w+)\s*\{", txt)}
+    for t in sorted(types):
+        mem = _struct_members(header, t)
+        if mem:
+            lines.append(f"  struct {t} declares only: {', '.join(mem)}")
+    return lines
+
+
 def _apply_renames(code: str, renames: dict[str, str]) -> str:
     if not renames:
         return code
@@ -3015,6 +3078,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     streaks: dict[str, int] = {}   # failed check -> consecutive attempts failing
     passed: dict[str, tuple[int, str, str]] = {}   # test -> (attempt, fn, its passing code)
     guard_rounds = 0
+    member_guard_rounds = 0
     sent_chars = sent_tokens = answer_tokens = 0   # measured inputs of _prompt_budget
     focus_tokens = 0   # answer size expected from a one-function turn (0: whole file)
     focus_turns: dict[str, int] = {}   # function short name -> one-function turns spent on it
@@ -3207,6 +3271,26 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 "Rejected BEFORE compiling (no attempt used): these names are defined nowhere: "
                 + ", ".join(unknown) + ".\n" + "\n".join(_header_names_for(unknown, header))
                 + "\nUse only names from the header, then resend the COMPLETE driver in one ```c block."})
+            continue
+        unknown_m = _unknown_members(code, header, hal)
+        if unknown_m:
+            known_m = (_struct_member_names(header) | _struct_member_names(hal)
+                       | _struct_member_names(code))
+            fixes_m = _sure_member_renames(unknown_m, known_m)
+            if fixes_m:
+                code = _apply_renames(code, fixes_m)
+                entry["content"] = _apply_renames(entry["content"], fixes_m)
+                prev_sig, prev_code = _submission_sig(code), code
+                unknown_m = [n for n in unknown_m if n not in fixes_m]
+        if unknown_m and member_guard_rounds < 2:
+            member_guard_rounds += 1
+            res.tool_calls["guard_rejects"] = guard_rounds + member_guard_rounds
+            say(f"   unknown struct members {unknown_m} -> rejected before compile")
+            messages.append({"role": "user", "content":
+                "Rejected BEFORE compiling (no attempt used): no struct in "
+                f"{component}.h or hal.h declares these members: " + ", ".join(unknown_m) + ".\n"
+                + "\n".join(_member_guard_lines(unknown_m, header, hal))
+                + "\nUse only members the headers declare, then resend the COMPLETE driver in one ```c block."})
             continue
         res.attempts += 1
         ok, out = harness.check(code, res.attempts)
