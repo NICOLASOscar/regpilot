@@ -2525,16 +2525,28 @@ def _raw_data_hints(test_output: str, code: str, component: str, cfg: Config | N
     lines += list(dict.fromkeys(notes))[:8]
     if unread:
         lines.append("Your reads never fill " + ", ".join(f"0x{r:02X}" for r in unread) + ".")
-    for q in qtys:
-        regs_q = sorted((r for r in rows if rows[r][1] == q), key=lambda r: -rows[r][2])
-        if all(r in where for r in regs_q):
-            terms = []
-            for r in regs_q:
-                _, _, raw_lo, reg_lo = rows[r]
-                t = where[r]
-                t = f"({t} >> {reg_lo})" if reg_lo else t
-                terms.append(f"((int32_t){t} << {raw_lo})" if raw_lo else f"(int32_t){t}")
-            lines.append(f"With your reads, the raw {q} = {' | '.join(terms)};")
+    def raw_expr(q: str, byte) -> str:
+        terms = []
+        for r in sorted((r for r in rows if rows[r][1] == q), key=lambda r: -rows[r][2]):
+            _, _, raw_lo, reg_lo = rows[r]
+            t = f"({byte(r)} >> {reg_lo})" if reg_lo else byte(r)
+            terms.append(f"((int32_t){t} << {raw_lo})" if raw_lo else f"(int32_t){t}")
+        return " | ".join(terms)
+
+    missing = [q for q in qtys if any(r not in where for r in rows if rows[r][1] == q)]
+    lines += [f"With your reads, the raw {q} = {raw_expr(q, where.get)};"
+              for q in qtys if q not in missing]
+    first, n = min(rows), len(rows)
+    if missing and max(rows) - first + 1 == n:
+        # The registers are not all read yet, so there is no expression to quote from the
+        # driver's own bytes -- and that is the turn where the read gets rewritten. mac
+        # bme280-20261115-103603 attempt 6 read one byte at 0xF7; the hint listed the
+        # register table only, and attempt 7 came back with the burst read asked for but
+        # adc_T from buf[0..2] (the raw pressure) and no >> 4 on the XLSB bytes, on the last
+        # turn bme280_read got (7/8). Give the expressions for the one read that fills them.
+        lines.append(f"After ONE read of {n} bytes starting at 0x{first:02X} into uint8_t buf[{n}] "
+                     f"(buf[k] = register 0x{first:02X} + k):")
+        lines += [f"  the raw {q} = {raw_expr(q, lambda r: f'buf[{r - first}]')};" for q in missing]
     return "\n".join(lines) + "\nBuild each raw value only from its own registers.\n"
 
 
