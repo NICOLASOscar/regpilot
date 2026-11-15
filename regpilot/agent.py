@@ -286,16 +286,17 @@ class Harness:
         if warn:
             out += "\nCOMPILER WARNINGS:\n" + "\n".join(warn)
         if not ok:   # a wrapped product gives wrong register values with no compiler warning
-            inc_note = _overflow_hints(code, (ROOT / f"specs/{self.c}.h").read_text()) + inc_note
+            inc_note = _overflow_hints(code, (ROOT / f"specs/{self.c}.h").read_text(), 4, out) + inc_note
         if inc_note:   # kept within the budget: long test output must not cut the notes
             out = _clip(out, MAX_FEEDBACK_CHARS - len(inc_note) - 1) + "\n" + inc_note
         return ok, _clip(out, MAX_FEEDBACK_CHARS)
 
 
-_DECL32 = re.compile(r"\b(?:u?int32_t|unsigned\s+int|unsigned|int)\s+\**\s*([A-Za-z_]\w*)\s*[,;=)\[]")
+_DECL32 = re.compile(r"\b(?:u?int32_t|unsigned\s+int|unsigned|int)\s+\**\s*([A-Za-z_][\w]*(?:\s*,\s*[A-Za-z_]\w*)*)\s*[,;=)\[]")
 _BIG_CONST = r"(?:\(\s*1[uU]?\s*<<\s*\d+\s*\)|1[uU]?\s*<<\s*\d+|0[xX][0-9a-fA-F]+[uU]?|\d+[uU]?)(?![\w.])"
 _MUL32 = re.compile(rf"([A-Za-z_][\w.>\-]*)\s*\*\s*({_BIG_CONST})|(?<![\w)])({_BIG_CONST})\s*\*\s*([A-Za-z_][\w.>\-]*)")
-_WIDE = re.compile(r"uint64_t|long\s+long|\d[uU]?[lL]{2}\b|double|float")
+_MUL_VAR = re.compile(r"\b([A-Za-z_][\w.>\-]*)\s*\*\s*([A-Za-z_][\w.>\-]*)\b")
+_WIDE = re.compile(r"u?int64_t|long\s+long|\d[uU]?[lL]{2}\b|double|float")
 
 
 def _const_value(text: str) -> int:
@@ -309,29 +310,55 @@ def _const_value(text: str) -> int:
         return 0
 
 
-def _overflow_hints(code: str, header: str = "", limit: int = 2) -> str:
-    """Flag `x * K` where x is a 32-bit variable and K >= 2^16: the product is computed in
-    32 bits and silently wraps, so the register values come out wrong with no warning.
-    Small models then re-read the (correct) formula forever instead of widening the type."""
-    names = set(_DECL32.findall(re.sub(r"//[^\n]*|/\*.*?\*/", "", header + "\n" + code, flags=re.S)))
+def _overflow_hints(code: str, header: str = "", limit: int = 2, test_output: str = "") -> str:
+    """Flag 32-bit products that silently wrap: `x * K` (K >= 2^16) and `x * y` where one
+    operand is a 32-bit variable. UBSan reports only the products that actually overflow at
+    runtime (test_output), and only on lines the tests reach. Small models then re-read the
+    (correct) formula forever instead of widening the type."""
+    names = {n.strip() for decl in _DECL32.findall(re.sub(r"//[^\n]*|/\*.*?\*/", "", header + "\n" + code, flags=re.S))
+             for n in decl.split(",")}
+    lines = code.splitlines()
     hits = []
-    for no, line in enumerate(code.splitlines(), 1):
+    seen = set()
+
+    def add(no: int, text: str) -> None:
+        if no not in seen and len(hits) < limit:
+            seen.add(no)
+            hits.append(f"- line {no}: {text}")
+
+    # confirmed at runtime: UBSan names the exact line and expression
+    for ln, expr in re.findall(r"\.c:(\d+):\d+: runtime error: (?:signed|unsigned) integer overflow: ([^\n]+)",
+                               test_output):
+        no = int(ln)
+        expr = expr.split(" cannot be represented")[0].strip()
+        if 0 < no <= len(lines) and not _WIDE.search(re.sub(r"//.*", "", lines[no - 1])):
+            add(no, f"UBSan caught this at runtime: `{expr}` is evaluated in 32-bit `int` and "
+                    f"overflows. Cast one operand to int64_t/uint64_t (`(int64_t)a * b`), then convert "
+                    f"the result back to the variable's type.")
+    for no, line in enumerate(lines, 1):
+        if len(hits) >= limit:
+            break
         line = re.sub(r"//.*|/\*.*?\*/", "", line)
         if _WIDE.search(line):
             continue
-        for m in _MUL32.finditer(line):
+        m = _MUL32.search(line)
+        if m:
             var, k = (m.group(1), m.group(2)) if m.group(1) else (m.group(4), m.group(3))
             base = re.split(r"->|\.", var)[-1]
-            if base not in names or _const_value(k) < 1 << 16:
-                continue
-            bits = 32 + (_const_value(k).bit_length() - 1)
-            hits.append(f"- line {no}: `{m.group(0).strip()}`: {var} is a 32-bit integer, so this product is "
+            if base in names and _const_value(k) >= 1 << 16:
+                bits = 32 + (_const_value(k).bit_length() - 1)
+                add(no, f"`{m.group(0).strip()}`: {var} is a 32-bit integer, so this product is "
                         f"computed in 32 bits and can need ~{bits} bits: it WRAPS silently before any "
                         f"division, giving wrong values. Cast one operand to uint64_t first "
                         f"(`(uint64_t){var} * ...`), then convert the final result back.")
-            break
-        if len(hits) >= limit:
-            break
+                continue
+        for mv in _MUL_VAR.finditer(line):
+            a, b = re.split(r"->|\.", mv.group(1))[-1], re.split(r"->|\.", mv.group(2))[-1]
+            if a in names or b in names:
+                add(no, f"`{mv.group(0).strip()}`: variable * variable with a 32-bit operand — the product "
+                        f"is computed in 32 bits and can WRAP silently. Widen one operand "
+                        f"(`(int64_t){mv.group(1)} * {mv.group(2)}`), then cast the result back.")
+                break
     if not hits:
         return ""
     return "INTEGER OVERFLOW (your formula may be right; the arithmetic type is too small):\n" + "\n".join(hits) + "\n"
@@ -3040,7 +3067,8 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                                           _layout_hints(prev_out, prev_code, component, cfg).rstrip(),
                                           _formula_hints(prev_out, component, cfg, header).rstrip(),
                                           _offset_hints(prev_out, prev_code, contract,
-                                                        component).rstrip()) if h)
+                                                        component).rstrip(),
+                                          _overflow_hints(prev_code, header, 3, prev_out).rstrip()) if h)
                    or "- Read each compiler error and fix that exact line.")
                 + ("\n" + focus if (focus := _focus_request(prev_out, contract, component))
                    else "\nResend the COMPLETE fixed driver in one ```c block.")})
@@ -3119,6 +3147,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 _layout_hints(o, prev_code, component, cfg),
                 _formula_hints(o, component, cfg, header),
                 _offset_hints(o, prev_code, contract, component),
+                _overflow_hints(prev_code, header, 3, o) if not whole else "",   # focus view cuts the note appended after RESULT
                 _failing_contract(o, contract, component) if whole else "",
                 _contract_reg_hints(o, prev_code, header, contract, component),
                 _fail_const_hints(o, prev_code, header, contract, component),

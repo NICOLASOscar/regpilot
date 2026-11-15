@@ -22,3 +22,30 @@ def test_widened_or_small_products_are_not_flagged():
             "    uint32_t c = b * 65536;\n"
             "    return 0; }\n")
     assert _overflow_hints(code) == ""
+
+
+def test_var_times_var_with_32bit_operand_is_flagged():
+    code = ("int32_t compensate(int16_t dig, int32_t var1) {\n"
+            "    int32_t var2 = dig * var1;\n"
+            "    return var2 + var1 * var1;\n"
+            "}\n")
+    hint = _overflow_hints(code)
+    assert "INTEGER OVERFLOW" in hint and "line 2" in hint and "line 3" in hint and "int64_t" in hint
+
+
+def test_multi_declarator_32bit_vars_are_all_known():
+    code = "int32_t compensate(void) {\n    int32_t var1, var2, var3;\n    var3 = var1 * var2;\n    return var3;\n}\n"
+    assert "line 3" in _overflow_hints(code)
+
+
+def test_ubsan_runtime_overflow_line_is_quoted():
+    code = "int f(int32_t a, int32_t b) { return a * b; }\n"
+    out = ("bme280.c:1:35: runtime error: signed integer overflow: 26735 * 968083 cannot be represented "
+           "in type 'int'\nRESULT 0/1 tests passed (0/1 checks)")
+    hint = _overflow_hints(code, test_output=out)
+    assert "line 1" in hint and "26735 * 968083" in hint and "int64_t" in hint
+
+
+def test_widened_var_product_is_not_flagged():
+    code = "int64_t f(int32_t a, int32_t b) { return (int64_t)a * b; }\n"
+    assert _overflow_hints(code) == ""
