@@ -36,3 +36,23 @@ def test_persistent_fails_names_function_and_count_only_for_repeats():
     assert "- sx1272_set_frequency: frequency not stored (failed 2 attempts in a row)" in txt
     assert "- sx1272_rx: rx rssi = 58, want -40 (failed 2 attempts in a row)" in txt  # latest message
     assert "PaDac" not in txt   # new failure, already in the test output
+
+
+def test_persistent_fails_on_a_focus_view_uses_streaks_of_the_full_run():
+    # Focus turns feed _persistent_fails the one-function view of the output while the
+    # streaks were counted on the full output: the repeated checks of the focused
+    # function must still be named (mac bme280-20261115-003051: focus on init at every
+    # fix turn, calibration checks failed again and again, and the section was not sent).
+    from regpilot.agent import _focus_view
+    contract = {"init": "Check the id, read the calibration.", "read": "Read and compensate."}
+    full1 = ("[PASS] init_ok\n  FAIL test_calibration_words:81: dig_T: got 1 want 2\n"
+             "[FAIL] calibration_words\n  FAIL check_measurement:148: t = 5, want 6\n"
+             "[FAIL] read_compensation\nRESULT 1/3 tests passed (2/5 checks)\n")
+    full2 = full1.replace("got 1 want 2", "got 1 want 2").replace("t = 5, want 6", "t = 7, want 6")
+    s = _fail_streaks(full1, {})
+    s = _fail_streaks(full2, s)
+    fn, view = _focus_view(full2, contract)
+    assert fn == "init"
+    txt = _persistent_fails(view, s, contract, "bme280")
+    assert "dig_T: got 1 want 2 (failed 2 attempts in a row)" in txt
+    assert "t = 7" not in txt   # belongs to the other function's test, cut from the view

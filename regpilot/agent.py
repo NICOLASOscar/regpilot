@@ -3137,7 +3137,8 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         def hints(o: str, whole: bool = True) -> list[str]:
             # whole=False: o is one function's view (_focus_view), which already lists its
             # failed checks; its contract is in the FOCUS request
-            return [h for h in (
+            pf = _persistent_fails(o, streaks, contract, component)
+            hs = [h for h in (
                 _lost_pass_hints(o, prev_code, passed),
                 _bounds_hints(o, prev_code),
                 _short_read_hints(o, prev_code, component, header),
@@ -3152,7 +3153,18 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 _contract_reg_hints(o, prev_code, header, contract, component),
                 _fail_const_hints(o, prev_code, header, contract, component),
                 _store_hints(o, prev_code, header, contract, component),
-                _persistent_fails(o, streaks, contract, component) if whole else "") if h]
+                pf) if h]
+            if not whole and pf:
+                # Focus turns are where stalls happen (the whole-file answer did not fit), and
+                # the STILL FAILING list is the one hint that counters resending code whose
+                # checks failed again. It was whole-file-only, so a run that focused every
+                # turn never saw it: mac bme280-20261115-003051 attempts 3-5 resent the same
+                # calibration values (dig_T got 17664 28416 6144 three times) with focus on
+                # init at every fix turn and no "failed N attempts in a row" section. It is
+                # short, so put it first and let the room cap drop the big sections instead.
+                hs.remove(pf)
+                hs.insert(0, pf)
+            return hs
 
         feedback = (head(out) + "".join(hints(out)) +
                     "Find the cause in the datasheet if needed, then resend the COMPLETE fixed "
