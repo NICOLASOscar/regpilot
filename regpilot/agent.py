@@ -960,6 +960,17 @@ def _fix_signatures(code: str, protos: dict[str, str]) -> tuple[str, list[str]]:
     return code, sorted(set(fixed))
 
 
+def _sampling_options(cfg) -> dict:
+    """Ollama options. temperature 0 = greedy (seed irrelevant); temperature > 0 uses
+    Qwen3's recommended non-thinking sampling (top_p 0.8, top_k 20) so that the seed
+    actually changes the trajectory in repeated-run success-rate campaigns."""
+    opts = {"temperature": cfg.temperature, "seed": cfg.seed, "num_ctx": cfg.num_ctx,
+            "num_predict": NUM_PREDICT, "repeat_penalty": 1.05, "repeat_last_n": 128}
+    if cfg.temperature > 0:
+        opts.update(top_p=0.8, top_k=20)
+    return opts
+
+
 def _think_kw(model: str) -> dict:
     """Hybrid Qwen3 tags (qwen3:8b, qwen3:14b) reason in a hidden <think> block by default:
     measured on the RTX 3060, ~70% of the generated tokens went there, so drivers got cut at
@@ -3512,9 +3523,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         try:
             for ch in client.chat(model=cfg.model, messages=messages, tools=tools_now, stream=True,
                                   **_think_kw(cfg.model),
-                                  options={"temperature": 0, "seed": 42, "num_ctx": cfg.num_ctx,
-                                           "num_predict": NUM_PREDICT, "repeat_penalty": 1.05,
-                                           "repeat_last_n": 128}):
+                                  options=_sampling_options(cfg)):
                 last = ch
                 chunks += 1
                 t_first = t_first or time.perf_counter()

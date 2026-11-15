@@ -17,6 +17,10 @@ class Config:
     ollama_host: str = "http://localhost:11434"
     num_ctx: int = 8192
     max_iterations: int = 8
+    # Sampling. Default = deterministic protocol (greedy, fixed seed). Success-rate
+    # campaigns set temperature > 0 and vary the seed per repetition.
+    temperature: float = 0.0
+    seed: int = 42
     chroma_dir: str = ".chroma"
     workspace_dir: str = "workspace"
     datasheet_dir: str = "datasheets"
@@ -30,7 +34,9 @@ class Config:
 
 _ENV = {"REGPILOT_OLLAMA_HOST": ("ollama_host", str),
         "REGPILOT_MODEL": ("model", str),
-        "REGPILOT_NUM_CTX": ("num_ctx", int)}
+        "REGPILOT_NUM_CTX": ("num_ctx", int),
+        "REGPILOT_TEMPERATURE": ("temperature", float),
+        "REGPILOT_SEED": ("seed", int)}
 
 
 def load_config(path: str | Path | None = None) -> Config:
