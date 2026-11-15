@@ -699,11 +699,17 @@ de la boucle agent ou du harnais (indices de compilation, rappel du contrat des 
         avec 7~recherches dans la datasheet et 9~lectures de page. Sur la RTX~5080, avec l'ancienne boucle, aucun des 9~runs SX1272 ne compile.
   \item \textbf{BME280} : sur les runs de la branche \code{autoloop} qui exécutent les tests, le meilleur score était 5~tests sur 8 (28/43 vérifications),
         atteint 10~fois sur le M2 et la GTX~1050~Ti~; dans la nuit du 13 au 14~novembre, trois runs sur le M2 atteignent 7~tests sur 8 (31/43 vérifications). Les échecs restants portent sur les formules de compensation
-        (dépassements d'entiers signés) et l'indexation des octets de calibration.
+        (dépassements d'entiers signés) et l'indexation des octets de calibration. Le 15~novembre, après 104~runs BME280 en échec et 20~correctifs
+        commités dans la journée, le run lancé au commit \code{1c65b7b} (86~commits après \code{dad8207}) \textbf{réussit~: 8 tests sur 8, 43 vérifications sur 43},
+        en 7~tentatives, 13~tours et \SI{1020}{s} (dont \SI{1012}{s} d'inférence, \num{11624}~tokens générés), avec 5~recherches dans la datasheet et 1~lecture de page.
+        Le driver produit (119~lignes) a été recompilé hors de la boucle avec les options du harnais (ASan et UBSan)~: 8/8, une seule alerte \code{-Wparentheses}.
+        Le dernier correctif ne touche que l'ordre du retour au modèle~: sur 15~champs de calibration erronés, seules les 12~premières environ indications
+        survivaient à la troncature du retour, et les champs d'humidité (\code{dig\_H4} à \code{dig\_H6}, derniers dans le source) n'étaient jamais signalés~;
+        les champs dont un test échoue passent désormais en tête.
 \end{itemize}
 
-Ce résultat n'est pas un taux de réussite~: la boucle change entre deux runs, et un seul run SX1272 a réussi. Il montre cependant que, à modèle
-et matériel identiques, le passage de 0 à 14/14 tests vient de la boucle agent. Rejouer la campagne de la RTX~5080 avec la dernière version de la boucle
+Ces résultats ne sont pas des taux de réussite~: la boucle change entre deux runs, et un seul run a réussi par composant. Ils montrent cependant que, à modèle
+et matériel identiques, le passage de 0 à 14/14 tests (SX1272) et de 0 à 8/8 tests (BME280) vient de la boucle agent. Rejouer la campagne de la RTX~5080 avec la dernière version de la boucle
 permettrait de séparer l'effet du matériel (taille de modèle, vitesse) de celui de la boucle~; cette campagne n'a pas été faite.
 
 \section{Mesures préliminaires sur RTX~3060 12~Go}\label{sec:rtx3060}
@@ -826,7 +832,7 @@ Les valeurs de mémoire au pic et de consommation électrique n'ont pas été me
 \begin{enumerate}
   \item Corriger la dégénérescence : pénalité de répétition, génération du driver fonction par fonction, et arrêt
         anticipé quand des n-grammes se répètent.
-  \item Atteindre un premier driver BME280 qui passe 8/8 tests en fichier entier (meilleur résultat~: 7/8 sur le M2 avec la boucle automatique) et 11/11 en mode pas à pas (meilleur~: 5/11)~; le SX1272 passe déjà 14/14 (section~\ref{sec:harness}).
+  \item Répéter le run BME280 réussi (8/8, commit \code{1c65b7b}) et vérifier que le SX1272 passe toujours 14/14 avec la même version de la boucle, pour estimer un taux de réussite~; atteindre 11/11 en mode pas à pas (meilleur~: 5/11).
   \item Rejouer les runs 4B/8B/14B de la RTX~5080 avec la dernière version de la boucle agent, et répéter le run SX1272 réussi pour estimer un taux de réussite.
   \item Répéter chaque configuration pas à pas (au moins 3~lancements) et comparer des variantes de modèle équivalentes (Instruct-2507 aux trois tailles)
         pour séparer l'effet de la taille de celui de la variante~; mesurer la puissance et la VRAM sur la 3060.
@@ -843,7 +849,7 @@ et les modèles 8B et 14B tiennent aussi entièrement en VRAM, le 14B à \SI{80}
 bande passante mémoire. En revanche, sur les \runsdone~runs complets sur la RTX~5080, aucun ne produit un driver qui passe tous les tests~: le meilleur résultat est de
 3~tests sur 8 pour le BME280 avec Qwen3~8B, les runs du 4B échouent tous à la compilation, et aucun run du 14B ne passe un seul test. Le matériel n'est donc plus le facteur
 limitant~; le levier est la boucle agent elle-même~: avec une version plus récente de cette boucle, Qwen3~4B
-sur le M2 8~Go a produit un driver SX1272 qui passe 14 tests sur 14 (section~\ref{sec:harness}).
+sur le M2 8~Go a produit un driver SX1272 qui passe 14 tests sur 14, puis un driver BME280 qui passe 8 tests sur 8 (un run réussi par composant, section~\ref{sec:harness}).
 Le mode pas à pas, où le harnais fournit le squelette et où le modèle écrit une fonction à la fois, rend la réussite partielle mesurable
 (5 tests sur 11 avec le 4B et avec le 14B, un seul lancement par configuration, section~\ref{sec:stepwise}).
 

@@ -27,9 +27,9 @@ Les tests C sont écrits à la main, jamais par l'agent. Ils tournent contre un 
 | Composant | Bus | Meilleur résultat | Modèle | Machine |
 |---|---|---|---|---|
 | Semtech SX1272 (LoRa) | SPI | ✅ **14/14 tests (90/90 vérifications)**, 7 tentatives, 38 min | Qwen3 4B Q4_K_M | MacBook Air M2 8 Go |
-| Bosch BME280 (capteur) | I²C | 5/8 tests (28/43 vérifications) | Qwen3 4B Q4_K_M | M2 8 Go / GTX 1050 Ti 4 Go |
+| Bosch BME280 (capteur) | I²C | ✅ **8/8 tests (43/43 vérifications)**, 7 tentatives, 17 min | Qwen3 4B Q4_K_M | MacBook Air M2 8 Go |
 
-Ces résultats viennent de la branche `autoloop`. Une boucle d'amélioration y relance l'agent et corrige la boucle agent ou le harnais après chaque série d'échecs, sans changer le modèle. Le run SX1272 réussi a été lancé au commit `a3ed24e`, après 43 runs en échec. C'est un premier succès, pas encore un taux de réussite.
+Ces résultats viennent de la branche `autoloop`. Une boucle d'amélioration y relance l'agent et corrige la boucle agent ou le harnais après chaque série d'échecs, sans changer le modèle. Le run SX1272 réussi a été lancé au commit `a3ed24e`, après 43 runs en échec ; le run BME280 réussi au commit `1c65b7b`, après 104 runs en échec. Ce sont des premiers succès, pas encore des taux de réussite.
 
 ### Étude matérielle
 
@@ -78,8 +78,8 @@ Le driver, les journaux et le rapport du run sont écrits dans `workspace/`.
 
 ## Limites connues
 
-- Un seul run SX1272 réussi pour l'instant : le taux de réussite reste à mesurer.
-- BME280 non résolu : les formules de compensation (entiers signés 32/64 bits) restent le point dur.
+- Un seul run réussi par composant pour l'instant : le taux de réussite reste à mesurer.
+- BME280 : les formules de compensation (entiers signés 32/64 bits) et l'indexation des octets de calibration restent le point dur (104 runs en échec avant le premier 8/8).
 - Deux composants seulement, testés contre des mocks, pas encore sur carte réelle.
 - Un run complet prend 30 à 40 min sur un M2 8 Go avec le modèle 4B.
 
