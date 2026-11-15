@@ -35,6 +35,22 @@ def test_view_moves_on_once_the_first_function_passes():
     assert fn == "set_config" and "BEFORE" in view and "value 5" not in view
 
 
+def test_view_rotates_to_the_failing_function_asked_least_often():
+    # mac bme280-20261115-015930: 7 one-function turns, all on init; set_config and read
+    # never got one
+    assert _focus_view(OUT, CONTRACT, {})[0] == "init"
+    fn, view = _focus_view(OUT, CONTRACT, {"init": 1})
+    assert fn == "set_config" and "BEFORE" in view and "word A" not in view
+    fn, view = _focus_view(OUT, CONTRACT, {"init": 1, "set_config": 1})
+    assert fn == "read" and "value 5" in view and "BEFORE" not in view
+    assert _focus_view(OUT, CONTRACT, {"init": 1, "set_config": 1, "read": 1})[0] == "init"
+    # a function whose tests pass is never picked, whatever its count
+    fixed = OUT.replace("  FAIL test_set_config_order:108: X must be written BEFORE Y\n", "") \
+               .replace("[FAIL] set_config_order", "[PASS] set_config_order")
+    assert _focus_view(fixed, CONTRACT, {"init": 2, "read": 1})[0] == "read"
+    assert _focus_view(fixed, CONTRACT, {"init": 2, "read": 2})[0] == "init"
+
+
 def test_view_of_unfinished_runs():
     crash = "[CRASH] read_compensation: AddressSanitizer\nYour driver crashed in x() at x.c:3"
     assert _focus_view(crash, CONTRACT) == ("read", crash)

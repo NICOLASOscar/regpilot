@@ -2795,12 +2795,15 @@ def _fit_feedback(text: str, limit: int) -> str:
     return out if len(out) <= limit else _cut_middle(out, limit)
 
 
-def _focus_view(test_output: str, contract: dict[str, str]) -> tuple[str, str] | None:
-    """(short name of the first function whose test fails, the test output restricted to
-    it): every test's status line and the RESULT line are kept, the failed checks of the
-    other functions' tests and the sanitizer/compiler lines after RESULT are left out. A
-    test named after no function (calibration_words) goes with the function of the test
-    run just before it. A crashed/hung run is returned whole; None if nothing ran."""
+def _focus_view(test_output: str, contract: dict[str, str],
+                turns: dict[str, int] | None = None) -> tuple[str, str] | None:
+    """(short name of the function to fix, the test output restricted to it): every test's
+    status line and the RESULT line are kept, the failed checks of the other functions'
+    tests and the sanitizer/compiler lines after RESULT are left out. The function is the
+    one with a failing test that had the fewest one-function turns so far (`turns`), the
+    first in test order among equals, so every failing function gets its share of the
+    attempts. A test named after no function (calibration_words) goes with the function of
+    the test run just before it. A crashed/hung run is returned whole; None if nothing ran."""
     def owner(test: str) -> str | None:
         cands = [n for n in contract if test == n or test.startswith(n + "_")]
         return max(cands, key=len) if cands else None
@@ -2811,10 +2814,11 @@ def _focus_view(test_output: str, contract: dict[str, str]) -> tuple[str, str] |
     fn_of, last = {}, None
     for _, t in _TEST_STATUS.findall(test_output):
         fn_of[t] = last = owner(t) or last
-    target = next((fn_of[t] for st, t in _TEST_STATUS.findall(test_output)
-                   if st == "FAIL" and fn_of[t]), None)
-    if not target:
+    failing = [fn_of[t] for st, t in _TEST_STATUS.findall(test_output)
+               if st == "FAIL" and fn_of[t]]
+    if not failing:
         return None
+    target = min(failing, key=lambda fn: (turns or {}).get(fn, 0))   # min keeps the first
     out, checks = [], []
     for line in test_output.split("\n"):
         m = _TEST_STATUS.match(line)
@@ -2921,6 +2925,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     guard_rounds = 0
     sent_chars = sent_tokens = answer_tokens = 0   # measured inputs of _prompt_budget
     focus_tokens = 0   # answer size expected from a one-function turn (0: whole file)
+    focus_turns: dict[str, int] = {}   # function short name -> one-function turns spent on it
     api = _header_protos(ROOT / f"specs/{component}.h")
 
     while res.turns < max_turns and res.attempts < cfg.max_iterations:
@@ -3200,7 +3205,12 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         # the minimal prompt (system + task_level2 + driver) + whole-file answer > num_ctx.
         min_feedback_chars = 500  # minimum useful feedback (test verdicts)
         whole_file_fits = room(answer_tokens) >= min_feedback_chars
-        view = _focus_view(out, contract) if (not whole_file_fits or len(feedback) > room(answer_tokens)) else None
+        # The one function is the failing one asked least often so far, not always the first:
+        # mac bme280-20261115-015930 spent all 7 fix turns on bme280_init (calibration words
+        # 6 -> 1 failed checks) while set_config (two writes in the wrong order) and read (no
+        # datasheet formula at all) kept their attempt-2 code until the attempts ran out.
+        view = (_focus_view(out, contract, focus_turns)
+                if (not whole_file_fits or len(feedback) > room(answer_tokens)) else None)
         target = _func_defs(prev_code).get(f"{component}_{view[0]}") if view else None
         if target:
             ask = _focus_request(view[1], contract, component, view[0])
@@ -3209,6 +3219,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 feedback = _focus_feedback(head(view[1]), hints(view[1], False), ask, room(tokens))
                 entry["content"] = f"```c\n{prev_code.rstrip()}\n```"
                 focused, focus_tokens, budget = True, tokens, 0
+                focus_turns[view[0]] = focus_turns.get(view[0], 0) + 1
                 res.tool_calls["focus_turns"] = res.tool_calls.get("focus_turns", 0) + 1
                 say(f"   feedback too long for a whole-file turn -> asking for {component}_{view[0]} only")
         messages.append({"role": "user", "content": feedback})
