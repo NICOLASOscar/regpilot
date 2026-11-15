@@ -1476,6 +1476,33 @@ def _null_guard_edit(func: str, body: str, ptrs: list[str], guard: str) -> str:
             f"Change it to:\n  {sig} {{\n      {guard}\n      {first}\n")
 
 
+_BUS_CALL = re.compile(r"\bhal_\w+_(?:read|write)\w*\s*(?=\()")
+_ARRAY_DECL = re.compile(r"\b(?:u?int\d+_t|(?:unsigned\s+)?char)\s+(\w+)\s*\[\s*(\d+)\s*\]")
+_BUF_ARG = re.compile(r"(?:\(\s*uint8_t\s*\*\s*\)\s*)?(?:&\s*(\w+)\s*\[\s*(\d+)\s*\]|(\w+)(?:\s*\+\s*(\d+))?)")
+
+
+def _overrun_hint(stmt: str, body: str) -> str:
+    """Size a bus transfer that runs past its local array, from the crashing statement and
+    the function it is in. The bare 'past the end of a buffer' was not enough for qwen3:4b
+    (mac bme280-20261115-022100: `uint8_t buf[2]` filled with 9 bytes at attempt 5, then
+    `hal_i2c_read(.., &buf[24], 7)` into `buf[26]` at attempts 6 AND 7)."""
+    sizes = {n: int(v) for n, v in _ARRAY_DECL.findall(body)}
+    for c in _BUS_CALL.finditer(stmt):
+        args = _c_args(stmt, c.end())
+        count = _c_value(args[-1], {}, sizes) if args and len(args) >= 2 else None
+        m = _BUF_ARG.fullmatch(args[-2]) if count else None
+        name = m and (m.group(1) or m.group(3))
+        if not name or name not in sizes:
+            continue
+        first, size = int(m.group(2) or m.group(4) or 0), sizes[name]
+        if first + count > size:
+            return (f"It transfers {count} bytes into {name}[{first}]..{name}[{first + count - 1}], but "
+                    f"`{name}` is declared with only {size} elements ({name}[0]..{name}[{size - 1}]). "
+                    f"Give each burst read its own array of at least as many bytes as the call "
+                    f"transfers (here {count}) and index that array from 0.\n")
+    return ""
+
+
 def _crash_report(out: str, component: str, code: str = "") -> str:
     """AddressSanitizer aborts with a ~2 KB dump (registers, libc frames, build ids) that
     small models cannot use, and the run ends without a RESULT line. Replace the dump with
@@ -1505,8 +1532,12 @@ def _crash_report(out: str, component: str, code: str = "") -> str:
     elif drv and _is_null_deref(m.group(2) if m else None, before):
         msg += _null_deref_hint(drv[0], drv[2], code, component)
     elif drv:
+        src = code.splitlines()
+        stmt = src[int(drv[2]) - 1].strip() if 0 < int(drv[2]) <= len(src) else ""
         msg += (f"Your driver crashed in {drv[0]}() at {component}.c:{drv[2]}: that line accesses "
-                "memory through an invalid pointer or past the end of a buffer.\n")
+                "memory through an invalid pointer or past the end of a buffer.\n"
+                + (f"The line is: `{stmt}`\n" if stmt else "")
+                + _overrun_hint(stmt, _func_defs(code).get(drv[0], "")))
     elif tst:
         msg += (f"The crash is in the test code (test_{component}.c:{tst[2]}) after your driver "
                 "returned: the test read memory through a pointer your driver set or should have "
@@ -1592,15 +1623,22 @@ def _score(test_output: str) -> tuple[int, int]:
     return (int(m.group(1)), int(m.group(2))) if m else (-1, -1)
 
 
-def _rolls_back(out: str, best_score: tuple[int, int] | None, compile_streak: int) -> bool:
+_BROKEN = ("COMPILATION FAILED", "[CRASH]")
+
+
+def _rolls_back(out: str, best_score: tuple[int, int] | None, broken_streak: int) -> bool:
     """Whether an attempt scoring below the best one is discarded. A first compile error is
     left in the history so the model fixes it in place: rolling it back hides the broken
     lines, and sx1272-20261112-105316 then repeated the same compile errors (an invented
-    struct member, an unbalanced ternary) from the restored code for attempts 4-8. Two
-    compile errors in a row, or a finished/hung/crashed run scoring lower, roll back."""
+    struct member, an unbalanced ternary) from the restored code for attempts 4-8. The same
+    holds for a first sanitizer crash, which names one statement: mac bme280-20261115-022100
+    rewrote bme280_init with burst reads three times (attempts 5-7), overran its buffer each
+    time, and each time got back its old one-byte-read code with a line number of a file it
+    could no longer see. Two compile errors/crashes in a row, or a finished/hung run scoring
+    lower, roll back."""
     if best_score is None or _score(out) >= best_score:
         return False
-    return not out.startswith("COMPILATION FAILED") or compile_streak >= 2
+    return not out.startswith(_BROKEN) or broken_streak >= 2
 
 
 def _regression_note(attempt: int, out: str, best_attempt: int, best_out: str,
@@ -2919,7 +2957,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
     focused = False   # the last stall warning asked for one function only
     prev_code = ""
     best = None   # (score, attempt, code, output) of the best tested attempt so far
-    compile_streak = 0   # consecutive attempts that did not compile
+    broken_streak = 0   # consecutive attempts that did not compile or crashed
     streaks: dict[str, int] = {}   # failed check -> consecutive attempts failing
     passed: dict[str, tuple[int, str, str]] = {}   # test -> (attempt, fn, its passing code)
     guard_rounds = 0
@@ -3140,8 +3178,8 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             break
         budget = FIX_BUDGET
         score = _score(out)
-        compile_streak = compile_streak + 1 if out.startswith("COMPILATION FAILED") else 0
-        if _rolls_back(out, best and best[0], compile_streak):
+        broken_streak = broken_streak + 1 if out.startswith(_BROKEN) else 0
+        if _rolls_back(out, best and best[0], broken_streak):
             # Regression: roll the history back to the best code and its failures.
             _, best_att, best_code, best_out = best
             say(f"   regression vs attempt {best_att} -> rolled back to its code")
@@ -3150,7 +3188,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             prev_sig, prev_code, prev_out = _submission_sig(best_code), best_code, best_out
             head = lambda shown, bad=out: _regression_note(res.attempts, bad, best_att, shown)
             out = best_out
-            compile_streak = 0
+            broken_streak = 0
         else:
             if not best or score >= best[0]:
                 best = (score, res.attempts, prev_code, out)

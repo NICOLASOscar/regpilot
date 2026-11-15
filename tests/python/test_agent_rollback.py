@@ -56,3 +56,15 @@ def test_first_compile_error_is_fixed_in_place_second_rolls_back():
     assert _rolls_back(COMPILE, best, 2)        # still broken after a fix: restore best
     assert _rolls_back(WORSE, best, 0) and _rolls_back(HANG, best, 0)
     assert not _rolls_back(COMPILE, None, 3) and not _rolls_back(BEST, best, 0)
+
+
+def test_first_crash_is_fixed_in_place_second_rolls_back():
+    # mac bme280-20261115-022100: attempts 5-7 each overran a buffer in a rewritten init and
+    # were each rolled back to the one-byte-read code, so the overrun was never fixed
+    from regpilot.agent import _rolls_back
+    crash = ("[CRASH] init_ok_and_chip_id: AddressSanitizer stack-buffer-overflow\n"
+             "Your driver crashed in bme280_init() at bme280.c:34\n")
+    best = _score(BEST)
+    assert not _rolls_back(crash, best, 1)      # model sees its code and the crashing line
+    assert _rolls_back(crash, best, 2)          # crash after a compile error or another crash
+    assert _rolls_back(HANG, best, 1)           # a hang names no statement: still discarded

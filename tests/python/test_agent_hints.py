@@ -332,3 +332,42 @@ def test_member_hints_nested_struct_and_parameters():
     assert "`dev->calib.dig_T1`" in h
     assert "osrs_t are function PARAMETERS" in h
     assert "dig_T1 are function" not in h
+
+
+OVERRUN_DUMP = """[PASS] nothing_yet
+=================================================================
+==1==ERROR: AddressSanitizer: stack-buffer-overflow on address 0x7bb6a33f00da at pc 0x1 bp 0x2 sp 0x3
+WRITE of size 7 at 0x7bb6a33f00da thread T0
+    #0 0x1 in memcpy ../../src/libsanitizer/sanitizer_common_interceptors.inc:827
+    #1 0x2 in hal_i2c_read /x/hal/mock/hal_mock.c:60
+    #2 0x3 in foo_init /w/run/foo.c:5
+    #3 0x4 in test_init_ok /x/tests/foo/test_foo.c:40
+SUMMARY: AddressSanitizer: stack-buffer-overflow
+==1==ABORTING"""
+OVERRUN_CODE = ("int foo_init(foo_dev_t *dev) {\n"
+                "    uint8_t buf[26];\n"
+                "    uint8_t small[2];\n"
+                "    if (hal_i2c_read(dev->addr, 0x10, buf, 26) != 0) return -1;\n"
+                "    if (hal_i2c_read(dev->addr, 0x40, &buf[24], 7) != 0) return -1;\n"
+                "    return 0;\n}\n")
+
+
+def test_crash_report_quotes_the_line_and_sizes_the_overrun():
+    from regpilot.agent import _crash_report
+    out = _crash_report(OVERRUN_DUMP, "foo", OVERRUN_CODE)
+    assert "Your driver crashed in foo_init() at foo.c:5" in out
+    assert "The line is: `if (hal_i2c_read(dev->addr, 0x40, &buf[24], 7) != 0) return -1;`" in out
+    assert "7 bytes into buf[24]..buf[30]" in out and "only 26 elements (buf[0]..buf[25])" in out
+    assert "[PASS] nothing_yet" in out
+
+
+def test_overrun_hint_forms_and_silence():
+    from regpilot.agent import _overrun_hint
+    body = OVERRUN_CODE
+    assert "9 bytes into small[0]..small[8]" in _overrun_hint("hal_i2c_read(a, 0x90, small, 9);", body)
+    assert "buf[20]..buf[27]" in _overrun_hint("x = hal_spi_read(0x90, buf + 20, 8);", body)
+    assert _overrun_hint("hal_i2c_read(a, 0x10, buf, 26);", body) == ""       # fits
+    assert _overrun_hint("hal_i2c_read(a, 0x10, buf, sizeof(buf));", body) == ""
+    assert _overrun_hint("hal_i2c_read(a, 0x10, out, 9);", body) == ""        # size unknown
+    assert _overrun_hint("dev->x = buf[30];", body) == ""                      # not a bus call
+    assert _overrun_hint("", "") == ""
