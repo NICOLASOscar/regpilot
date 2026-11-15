@@ -214,3 +214,43 @@ def test_index_map_lists_every_wrong_statement():
     last = next(l for l in h.split("\n") if l.startswith(f"- dig_W{n - 1} "))
     assert "uses b[31] = register 0xA7; b[32] = register 0xA8" in last
     assert "the table puts it at 0xA6 = b[30], 0xA7 = b[31]." in last
+
+
+def test_index_map_flags_a_wrong_field_the_driver_never_assigns():
+    # bme280-20261115-114709 (mac) attempts 6-7: bme280_init dropped the dig_H2/dig_H3
+    # statements, the fields stayed 0 ("got 0 0 want 362 0") and no statement-based note
+    # could fire - there was no statement to map.
+    from regpilot.agent import _index_map_hints
+    rows = [("0xE1 / 0xE2", "dig_H2", "[7:0] / [15:8]", "signed short"),
+            ("0xE2", "dig_H3", "[7:0]", "unsigned char")]
+    code = ("int f(dev_t *dev) {\n  uint8_t buf2[7];\n"
+            "  hal_i2c_read(dev->addr, 0xE1, buf2, 7);\n"
+            "  dev->calib.dig_H3 = buf2[1];\n  return 0;\n}\n")
+    h = _index_map_hints(code, rows, "", {"dig_H2", "dig_H3"})
+    assert "dig_H2" in h and "NEVER assigns" in h
+    assert "The table puts dig_H2 at 0xE1 / 0xE2; in your buffers: 0xE1 = buf2[0], 0xE2 = buf2[1]." in h
+    assert "Write: dig_H2 = (int16_t)((buf2[1] << 8) | buf2[0]);" in h
+    assert "dig_H3" not in h                    # assigned (from the right byte here)
+    assert _index_map_hints(code, rows, "") == ""   # without the failing names, silent
+
+
+def test_index_map_never_assigns_without_a_read_for_the_register():
+    from regpilot.agent import _index_map_hints
+    rows = [("0xE1 / 0xE2", "dig_H2", "[7:0] / [15:8]", "signed short")]
+    code = ("int f(dev_t *dev) {\n  uint8_t b[26];\n"
+            "  hal_i2c_read(dev->addr, 0x88, b, 26);\n  return 0;\n}\n")
+    h = _index_map_hints(code, rows, "", {"dig_H2"})
+    assert "NEVER assigns" in h and "0xE1 = not fetched by any of your reads" in h
+    assert "Write:" not in h                    # no expression without the bytes
+
+
+@pytest.mark.skipif(not PAGES, reason="datasheet pages not extracted")
+def test_layout_says_when_a_wrong_field_is_never_assigned():
+    # bme280-20261115-114709 (mac) attempts 6-8: "dig_H2/H3: got 0 0 want 362 0" - the token
+    # is dig_H2 only, the suffixed dig_H3 must be caught too.
+    out = "  FAIL test_calibration_words:88: dig_H2/H3: got 0 0 want 362 0\n"
+    code = ("int bme280_init(bme280_dev_t *dev, uint8_t addr) {\n  uint8_t buf2[7];\n"
+            "  hal_i2c_read(addr, 0xE1, buf2, 7);\n  return 0;\n}\n")
+    h = _layout_hints(out, code, "bme280", _Cfg())
+    assert "NEVER assigns" in h
+    assert "dig_H2" in h and "dig_H3" in h

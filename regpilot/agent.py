@@ -2299,7 +2299,11 @@ def _layout_hints(test_output: str, code: str, component: str, cfg: Config | Non
             + ", then take the field at register R "
               "from buf[R - start_of_its_block]. '[7:0] / [15:8]' means LSB at the lower address: "
               "word = buf[i] | (buf[i+1] << 8); cast to the listed signed/unsigned type.\n"
-            + _index_map_hints(code, rows, component))
+            # "dig_H2/H3: got 0 0 ..." names only dig_H2 as a token; catch the suffixed fields
+            # too, so a dropped dig_H3 statement is reported next to dig_H2.
+            + _index_map_hints(code, rows, component,
+                               hit | {f for f in names for b in bad
+                                      if len(b) >= 2 and f.endswith(b)}))
 
 
 _BUS_FILL = re.compile(r"\b(?:rd|hal_\w+_read)\s*\(\s*[^,()]+,\s*(\w+)\s*,\s*"
@@ -2370,12 +2374,17 @@ def _const_index(expr: str) -> int | None:
                for sg, t in re.findall(r"([-+]?)(0[xX][0-9A-Fa-f]+|\d+)", expr))
 
 
-def _index_map_hints(code: str, rows: list, component: str) -> str:
+def _index_map_hints(code: str, rows: list, component: str, wrong: set | None = None) -> str:
     """The layout table plus 'buf[R - start]' was not enough: qwen3:4b kept taking fields
     from the wrong bytes (pc1050ti bme280-20261113-103323 attempts 4-7: dig_H1 = buf1[24],
     which is register 0xA0, after reading 0x88..0xA1; attempts 1 and 8 indexed buf[26] of
     a 26-byte read for a field at 0xE1). For each table field the driver assembles from a
     buffer its own bus reads filled, say which register every byte it uses really holds.
+
+    A field named in `wrong` that the code never assigns at all gets its own note: mac
+    bme280-20261115-114709 attempts 6-7 dropped the dig_H2/dig_H3 statements from
+    bme280_init ("got 0 0 want 362 0" for three attempts) and no statement-based note
+    could fire - there was no statement to map.
 
     The map follows the reads in source order: mac bme280-20261113-220058 refilled ONE buf
     from 0x88 (26 B), 0x8E (10 B) and 0xE1 (7 B) and took dig_P6..P9 from buf[10..17] of the
@@ -2385,6 +2394,8 @@ def _index_map_hints(code: str, rows: list, component: str) -> str:
     want = {f: {int(a, 16) for a in re.findall(r"0x([0-9A-Fa-f]{2})", a0)} for a0, f, _, _ in rows}
     layout = {f: (a0, bits, t) for a0, f, bits, t in rows}
     notes, explained = [], 0   # explained: wrong-register notes written out in full so far
+    # Collect (priority, note) so fields currently failing (in `wrong`) appear first and survive clipping
+    raw_notes: list[tuple[int, str]] = []
     for body in _func_defs(code).values():
         for m in _FIELD_SET.finditer(body):
             field, rhs = m.groups()
@@ -2400,7 +2411,8 @@ def _index_map_hints(code: str, rows: list, component: str) -> str:
             if got == want[field]:
                 note = _bit_order_note(field, rhs, regs, layout[field])
                 if note:
-                    notes.append(note)
+                    # bit-order notes are lower priority than wrong-register notes
+                    raw_notes.append((1 if wrong and field in wrong else 0, note))
                 continue
             parts = []
             for v, i in dict.fromkeys(used):
@@ -2430,13 +2442,43 @@ def _index_map_hints(code: str, rows: list, component: str) -> str:
             fix = (f" Write: {field} = {_field_expr(lay, layout[field][2], held)};"
                    if lay and {r for r, *_ in lay} == set(held) else "")
             said = f"- {field} = {' '.join(rhs.split())[:90]}; uses {'; '.join(parts)}"
+            prio = 2 if wrong and field in wrong else 1
             if fix and explained >= _MAP_EXPLAINED:
                 # same finding, same fix as the notes above: only what differs, so that EVERY
                 # wrong statement gets its line (see the return below)
-                notes.append(f"{said}, the table puts it at {', '.join(home)}.{fix}")
+                raw_notes.append((prio, f"{said}, the table puts it at {', '.join(home)}.{fix}"))
                 continue
             explained += 1
-            notes.append(f"{said} (your reads: {spans}). The table puts {field} at "
+            raw_notes.append((prio, f"{said} (your reads: {spans}). The table puts {field} at "
+                         + " / ".join(f"0x{a:02X}" for a in sorted(want[field]))
+                         + f"; in your buffers: {', '.join(home)}.{fix}"))
+    # Sort by priority (highest first) so failing fields survive feedback clipping
+    raw_notes.sort(key=lambda x: -x[0])
+    notes = [n for _, n in raw_notes]
+    if wrong:
+        assigned = {f for f, _ in _FIELD_SET.findall(code)}
+        allregs: dict[str, dict[int, int]] = {}
+        sizes: dict[str, int] = {}
+        for body in _func_defs(code).values():
+            r, s = _buffer_regs(body, consts, reuse=True)
+            for v, slot in r.items():
+                allregs.setdefault(v, {}).update(slot)
+                sizes[v] = s.get(v, sizes.get(v, 1))
+        for field in sorted(f for f in wrong if f in want and f not in assigned):
+            home, held = [], {}
+            for a in sorted(want[field]):
+                at = sorted((v, k) for v, ks in allregs.items() for k, rr in ks.items() if rr == a)
+                if at:
+                    v, k = at[0]
+                    held[a] = f"{v}[{k}]" if sizes.get(v, 1) > 1 or k else v
+                    home.append(f"0x{a:02X} = {held[a]}")
+                else:
+                    home.append(f"0x{a:02X} = not fetched by any of your reads (extend or add a read)")
+            lay = _layout_parts(layout[field])
+            fix = (f" Write: {field} = {_field_expr(lay, layout[field][2], held)};"
+                   if lay and {r for r, *_ in lay} == set(held) else "")
+            notes.append(f"- {field}: your driver NEVER assigns it (no `-> {field} =` anywhere), "
+                         "so it keeps its initial value 0. The table puts " + field + " at "
                          + " / ".join(f"0x{a:02X}" for a in sorted(want[field]))
                          + f"; in your buffers: {', '.join(home)}.{fix}")
     if not notes:
