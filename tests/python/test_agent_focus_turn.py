@@ -85,3 +85,23 @@ def test_focus_request_for_a_named_function():
     assert "bme_init()" in ask and "new helper" in ask and CONTRACT["init"] in ask
     # without a name: the first function a failing test is named after, as before
     assert "bme_set_config()" in _focus_request(OUT, CONTRACT, "bme")
+
+
+def test_focus_code_keeps_only_the_focused_api_function_and_helpers():
+    from regpilot.agent import _focus_code, _short_read_hints
+    code = ('#include "foo.h"\n'
+            "static int rd(uint8_t a, uint8_t r, uint8_t *v) { return hal_i2c_read(a, r, v, 1); }\n"
+            "int foo_init(foo_dev_t *dev) {\n    uint8_t buf[4];\n"
+            "    if (rd(dev->addr, 0x10, buf) != 0) return -1;\n    dev->x = buf[0] | (buf[1] << 8);\n"
+            "    return 0;\n}\n"
+            "int foo_read(foo_dev_t *dev, int32_t *out) {\n    uint8_t d[2];\n"
+            "    if (hal_i2c_read(dev->addr, 0x20, d, 2) != 0) return -1;\n"
+            "    *out = (d[0] << 8) | d[1];\n    return 0;\n}\n")
+    contract = {"init": "set up", "read": "read the value"}
+    own = _focus_code(code, contract, "foo", "read")
+    assert "foo_read" in own and "static int rd(" in own and "foo_init" not in own
+    out = "  FAIL test_read:9: value 3, want 7\n[FAIL] read\nRESULT 1/2 tests passed (1/2 checks)\n"
+    # the one-byte read of foo_init is not the business of a turn that rewrites foo_read
+    assert "0x10" in _short_read_hints(out, code, "foo")
+    assert _short_read_hints(out, own, "foo") == ""
+    assert "0x10" in _short_read_hints(out, _focus_code(code, contract, "foo", "init"), "foo")

@@ -3135,6 +3135,23 @@ def _focus_view(test_output: str, contract: dict[str, str],
     return target, "\n".join(out)
 
 
+def _focus_code(code: str, contract: dict[str, str], component: str, fn: str) -> str:
+    """The driver without the definitions of the API functions other than `fn` (short name):
+    what a one-function turn can change -- `fn` and the static helpers.
+
+    Hints that scan the whole driver filled a one-function turn with the statements of
+    functions the model was told to leave alone: bme280-20261115-094555 (mac, qwen3:4b, 6/8)
+    asked for bme280_read at attempts 4 and 6 with 1.4k chars of ONE-BYTE READS about the
+    rd() calls of bme280_init in front, so REFERENCE FORMULAS was 'omitted to fit the
+    context window' both times and the model resent an invented compensation formula."""
+    defs = _func_defs(code)
+    for name in contract:
+        body = defs.get(f"{component}_{name}")
+        if body and name != fn:
+            code = code.replace(body, "")
+    return code
+
+
 def _cap_bullets(text: str, keep: int = 2) -> str:
     """text with every run of consecutive '- ' lines cut to its first `keep` lines; one
     line stands for the others (they repeat the same finding for other statements)."""
@@ -3496,16 +3513,19 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             head = lambda shown: f"Test harness output for attempt {res.attempts}:\n```\n{shown}\n```\n"
         streaks = _fail_streaks(out, streaks)
 
-        def hints(o: str, whole: bool = True) -> list[str]:
-            # whole=False: o is one function's view (_focus_view), which already lists its
-            # failed checks; its contract is in the FOCUS request
+        def hints(o: str, fn: str | None = None) -> list[str]:
+            # fn: o is the view of that one function (_focus_view), which already lists its
+            # failed checks; its contract is in the FOCUS request, and the hints that scan
+            # the driver's bus reads only look at what the turn can change (_focus_code)
+            whole = fn is None
+            own_code = prev_code if whole else _focus_code(prev_code, contract, component, fn)
             pf = _persistent_fails(o, streaks, contract, component)
             hs = [h for h in (
                 _lost_pass_hints(o, prev_code, passed),
                 _bounds_hints(o, prev_code),
-                _short_read_hints(o, prev_code, component, header),
+                _short_read_hints(o, own_code, component, header),
                 _byteswap_hints(o, prev_code),
-                _register_coverage_hints(o, prev_code, header),
+                _register_coverage_hints(o, own_code, header),
                 _raw_data_hints(o, prev_code, component, cfg),
                 _layout_hints(o, prev_code, component, cfg),
                 _formula_hints(o, component, cfg, header),
@@ -3555,7 +3575,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             ask = _focus_request(view[1], contract, component, view[0])
             tokens = int(len(target) / MIN_CHARS_PER_TOKEN)
             if len(head(view[1])) + len(ask) <= room(tokens):   # else even this cannot fit
-                feedback = _focus_feedback(head(view[1]), hints(view[1], False), ask, room(tokens))
+                feedback = _focus_feedback(head(view[1]), hints(view[1], view[0]), ask, room(tokens))
                 entry["content"] = f"```c\n{prev_code.rstrip()}\n```"
                 focused, focus_tokens, budget = True, tokens, 0
                 focus_turns[view[0]] = focus_turns.get(view[0], 0) + 1
