@@ -1112,7 +1112,9 @@ def _member_hints(test_output: str, component: str) -> list[str]:
         real = [n for _, n in fields]
         h = f"{typ} has NO member {', '.join(sorted(members))}."
         if real:
-            h += f" Its ONLY members are: {', '.join(real)}. Do not invent fields."
+            h += (f" Its ONLY members are: {', '.join(real)}. The header struct is fixed: never add a "
+                  "field and never store a parameter in the struct; keep such a value in a local "
+                  "variable or read it from the chip register when you need it.")
         nested: dict[str, list[str]] = {}
         for ftyp, fname in fields:
             inner = set(_struct_members(text, ftyp)) if ftyp else set()
@@ -1435,6 +1437,218 @@ def _dig_h_hints(test_output: str, component: str) -> str:
     if not any(re.search(r"dig_H[456]\b", l) for l in fails):
         return ""
     return DIG_H_SNIPPET
+
+
+# --- Lot B (campaign #4, 66 runs, 0 successes) ------------------------------------------
+
+_PTR_DECL = re.compile(r"(?:\bstruct\s+)?\b([A-Za-z_]\w*)\s*\*\s*(?:const\s+)?([A-Za-z_]\w*)\s*(?=[,)=;])")
+_MEMBER_STORE = re.compile(r"^([ \t]*)([A-Za-z_]\w*)\s*->\s*([A-Za-z_]\w*)((?:\s*\.\s*[A-Za-z_]\w*)*)"
+                           r"\s*=(?!=)\s*([^;{}]*);[ \t]*$")
+_CALL_IN = re.compile(r"\b(?!sizeof\b)[A-Za-z_]\w*\s*\(")
+
+
+def _member_path_ok(header: str, typ: str, path: list[str]) -> tuple[bool, str, str]:
+    """Walk `ptr->a.b.c` through the header's struct types: (all members exist, the struct
+    type lacking a member, that member)."""
+    for i, name in enumerate(path):
+        fields = _struct_fields(header, typ)
+        hit = next((t for t, n in fields if n == name), None)
+        if hit is None:
+            return False, typ, name
+        if i + 1 < len(path):
+            if not hit or not _struct_fields(header, hit):
+                return True, "", ""   # not a by-value struct of the header: leave it to gcc
+            typ = hit
+    return True, "", ""
+
+
+def _blank_comments(code: str) -> str:
+    """The code with every comment replaced by spaces (newlines kept): same line numbers."""
+    return _COMMENT.sub(lambda m: m.group(0) if m.group(0)[0] in "\"'"
+                        else re.sub(r"[^\n]", " ", m.group(0)), code)
+
+
+def _drop_invented_stores(code: str, header: str) -> tuple[str, list[str]]:
+    """Remove the statements that ONLY store into a member the header's struct does not
+    declare (`dev->gain = gain;`): a sure compile error (the type comes from the header),
+    and the main compile blocker of campaign #4 (SX1272: 52 `dev->gain = gain;`, plus
+    dev->irq_flags, dev->rssi, dev->lna_gain, rx->size). Only a whole-line statement
+    `ptr->member[.sub] = expr;` with ptr declared `T *ptr` (T a struct of the header), a
+    plain `=`, no function call in expr (no bus access is lost) and not the lone body of
+    a braceless if/else/for/while is removed; reads of an invented member are left to the
+    compiler and _member_hints. Returns (code, "line N: `stmt` (T has no member m)")."""
+    hdr = re.sub(r"/\*.*?\*/", "", header, flags=re.S)
+    own_types = set(re.findall(r"\}\s*(\w+)\s*;", re.sub(r"/\*.*?\*/", "", code, flags=re.S)))
+    macros = set(re.findall(r"#\s*define\s+(\w+)", code))
+    lines = code.splitlines(keepends=True)
+    blank = _blank_comments(code).splitlines(keepends=True)
+    drop, notes = set(), []
+    for fn, text in _func_defs(code).items():
+        base = code.find(text)
+        ptrs = {}
+        for m in _PTR_DECL.finditer(text):
+            typ, var = m.group(1), m.group(2)
+            if typ in own_types or not _struct_fields(hdr, typ):
+                continue
+            if ptrs.get(var, typ) != typ:   # one name, two types: ambiguous
+                ptrs[var] = None
+            else:
+                ptrs[var] = typ
+        if not ptrs:
+            continue
+        first = code[:base].count("\n")
+        last = first + text.count("\n")
+        for i in range(first, min(last + 1, len(lines))):
+            m = _MEMBER_STORE.match(blank[i].rstrip("\n"))
+            if not m or not ptrs.get(m.group(2)) or _CALL_IN.search(m.group(5)):
+                continue
+            path = [m.group(3)] + re.findall(r"\w+", m.group(4))
+            if any(p in macros for p in path):
+                continue
+            ok, typ, bad = _member_path_ok(hdr, ptrs[m.group(2)], path)
+            if ok:
+                continue
+            prev = next((blank[j].strip() for j in range(i - 1, first - 1, -1) if blank[j].strip()), "")
+            if re.search(r"\)$|^(?:\}\s*)?else$|^do$", prev):   # braceless if/else/loop body
+                continue
+            drop.add(i)
+            notes.append(f"line {i + 1}: `{blank[i].strip()}` ({typ} has no member `{bad}`)")
+    if not drop:
+        return code, []
+    return "".join(l for i, l in enumerate(lines) if i not in drop), notes
+
+
+def _dropped_stores_note(notes: list[str]) -> str:
+    return ("NOTE: these statements stored into struct members that the header does NOT declare "
+            "(a sure compile error); the harness REMOVED them before compiling:\n  "
+            + "\n  ".join(notes)
+            + "\nThe header struct is fixed: never add a field and never store a parameter in "
+              "the struct. Keep the value in a local variable, use the parameter directly, or "
+              "read it back from the chip register when you need it.\n")
+
+
+_SHIFT = re.compile(r"<<\s*(\d+)\b(?!\s*=)|([A-Za-z_]\w*)\s*<<=\s*(\d+)\b")
+_INT_WIDTH = [(r"(?:unsigned\s+|signed\s+)?long\s+long(?:\s+int)?|u?int64_t|size_t", 64),
+              (r"u?int32_t|(?:unsigned|signed)(?:\s+int)?|int|(?:unsigned\s+|signed\s+)?long(?:\s+int)?", 32),
+              (r"u?int16_t|(?:unsigned\s+|signed\s+)?short(?:\s+int)?", 16),
+              (r"u?int8_t|(?:unsigned\s+|signed\s+)?char", 8)]
+_TYPE_ALT = "|".join(f"(?:{p})" for p, _ in _INT_WIDTH)
+_VAR_DECL = re.compile(rf"(?<![\w(])(?:const\s+|static\s+|volatile\s+)*({_TYPE_ALT})\s+(?!\()([^;(){{}}]*?)\s*(?=[;)])")
+_CAST_OPND = re.compile(rf"^\(\s*({_TYPE_ALT})\s*\)\s*\(?\s*[\w>.\-]+\s*\)?$")
+
+
+def _int_width(typ: str) -> int:
+    t = re.sub(r"\s+", " ", typ.strip())
+    return next(w for p, w in _INT_WIDTH if re.fullmatch(p, t))
+
+
+def _decl_widths(fn_text: str) -> dict[str, tuple[str, int]]:
+    """name -> (declared type, bits) of the integer parameters and locals of one function
+    (`int32_t a, b = 1;` declares both); a name declared with two widths is dropped."""
+    out: dict[str, tuple[str, int] | None] = {}
+    head = fn_text[:fn_text.find("{")]
+    params = head[head.find("(") + 1:head.rfind(")")]
+    chunks = [(m.group(1), m.group(2)) for m in _VAR_DECL.finditer(fn_text[len(head):])]
+    for p in params.split(","):
+        m = re.fullmatch(rf"\s*(?:const\s+)?({_TYPE_ALT})\s+(\w+)\s*", p)
+        if m:
+            chunks.append((m.group(1), m.group(2)))
+    for typ, names in chunks:
+        if "*" in names:
+            continue
+        depth, cur, parts = 0, "", []
+        for ch in names:   # split on top-level commas only
+            depth += ch in "([{"
+            depth -= ch in ")]}"
+            if ch == "," and not depth:
+                parts.append(cur)
+                cur = ""
+            else:
+                cur += ch
+        parts.append(cur)
+        for part in parts:
+            n = re.match(r"\s*([A-Za-z_]\w*)\s*(?:=|\[|$)", part)
+            if not n or "[" in part.split("=")[0]:
+                continue
+            w = (re.sub(r"\s+", " ", typ), _int_width(typ))
+            if out.get(n.group(1), w) != w:
+                out[n.group(1)] = None
+            else:
+                out[n.group(1)] = w
+    return {k: v for k, v in out.items() if v}
+
+
+def _strip_parens(expr: str) -> str:
+    """expr without the parentheses that enclose all of it: `((x))` -> `x`, `(a) + (b)` kept."""
+    e = expr.strip()
+    while e.startswith("(") and e.endswith(")"):
+        depth = 0
+        for i, ch in enumerate(e):
+            depth += (ch == "(") - (ch == ")")
+            if not depth and i < len(e) - 1:
+                return e
+        e = e[1:-1].strip()
+    return e
+
+
+# a failed check on a computed value: "pressure 966004523, want 22523315", "got 5 want -300",
+# "RegFrMsb = 0x00, want 0xD9"
+_VALUE_FAIL = re.compile(r"^[ \t]*FAIL [^\n]*\bwant\b[ \t]*[-+]?(?:0[xX])?[0-9][^\n]*$", re.M)
+
+
+def _shift_overflow_hints(test_output: str, code: str, limit: int = 3) -> str:
+    """A left shift whose result needs more than 32 bits, applied to a 32-bit (or narrower)
+    operand: it wraps with no sanitizer message (the harness builds with
+    -fno-sanitize=shift-base), only wrong values. Campaign #4 BME280: `int32_t p_raw =
+    1048576 - adc_P; p = (((p_raw<<31) - var2_p) * 3125) / var1_p;` -> pressure got 966004523
+    want 22523315, and _overflow_hints (products only, lines with int64_t skipped) said
+    nothing. Fires only next to a FAIL line on a value (`..., want N`). Operand = a variable declared in
+    the same function with W bits and a shift N >= 16 with W + N > 32, or a cast to a
+    <= 32-bit type shifted by >= 32 (`((int32_t)x) << 35`); `((int32_t)dig_H4) << 20` of the
+    datasheet's 32-bit humidity formula fits and is not flagged."""
+    if not _VALUE_FAIL.search(test_output):
+        return ""
+    clean = _blank_comments(code)
+    hits, seen = [], set()
+    for fn, text in _func_defs(clean).items():
+        widths = _decl_widths(text)
+        first = clean[:clean.find(text)].count("\n")
+        for k, line in enumerate(text.splitlines()):
+            no = first + k + 1
+            for m in _SHIFT.finditer(line):
+                if m.group(1):
+                    n = int(m.group(1))
+                    s = _operand_start(line, m.start())
+                    opnd = line[s:m.start()].strip() if s is not None else ""
+                else:
+                    n, opnd = int(m.group(3)), m.group(2)
+                bare = _strip_parens(opnd)
+                if re.fullmatch(r"[A-Za-z_]\w*", bare) and bare in widths:
+                    typ, w = widths[bare]
+                    if n < 16 or w > 32 or w + n <= 32:
+                        continue
+                    what = f"`{bare}` is declared `{typ}` ({w} bits) in {fn}()"
+                    fix = (f"declare `{bare}` as `int64_t` (and every operand it is combined with), "
+                           f"or cast BEFORE shifting: `((int64_t){bare}) << {n}`")
+                elif (c := _CAST_OPND.fullmatch(bare)) and n >= 32 and _int_width(c.group(1)) <= 32:
+                    typ, w = re.sub(r"\s+", " ", c.group(1)), _int_width(c.group(1))
+                    what = f"`{bare}` is cast to `{typ}` ({w} bits)"
+                    fix = (f"cast to `int64_t` instead: `{re.sub(re.escape(c.group(1)), 'int64_t', bare, count=1)}"
+                           f" << {n}`")
+                else:
+                    continue
+                if no in seen or len(hits) >= limit:
+                    continue
+                seen.add(no)
+                hits.append(f"- line {no}: `{_clip_stmt(line)}` {WRONG_MARK}: {what}, so `{opnd} << {n}` "
+                            f"needs up to {w + n} bits: the result exceeds 32 bits and is silently cut "
+                            f"(no sanitizer message, only wrong values). Fix: {fix}.")
+    if not hits:
+        return ""
+    return ("SHIFT OVERFLOW (a value test fails; the formula may be right, the type is too small):\n"
+            + "\n".join(hits)
+            + "\nDeclare the operands of a formula that needs more than 32 bits as int64_t (cast before "
+              "the shift, not after), then convert the final result to the output type.\n")
 
 
 _STRING_H = {"memcpy", "memset", "memcmp", "memmove", "strlen", "strcmp", "strncmp", "strcpy", "strncpy"}
@@ -1906,14 +2120,105 @@ def _crash_report(out: str, component: str, code: str = "") -> str:
 
 
 _UNBOUNDED = re.compile(r"\bwhile\s*\(\s*(?:1|true)\s*\)|\bfor\s*\(\s*;\s*;\s*\)")
-_READ_ARG = re.compile(r"\b(?:rd|hal_\w+_read)\s*\(\s*(?:[\w>\-.]+\s*,\s*)?([A-Za-z_]\w*)\s*[,)]")
+
+
+def _match_close(text: str, i: int) -> int:
+    """Index just past the bracket closing the one at text[i] ('(' or '{'); len(text) if none."""
+    pair = {"(": ")", "{": "}"}[text[i]]
+    depth = 0
+    for j in range(i, len(text)):
+        if text[j] == text[i]:
+            depth += 1
+        elif text[j] == pair:
+            depth -= 1
+            if not depth:
+                return j + 1
+    return len(text)
+
+
+_LOOP_KW = re.compile(r"\b(while|for|do)\b\s*(?=[({])")
+_POLL_READ = re.compile(r"\b(?:rd|\w*[Rr]ead\w*)\s*\(\s*(?:[\w>\-.]+\s*,\s*)?([A-Za-z_]\w*|0[xX][0-9A-Fa-f]+)\s*[,)]")
+
+
+def _poll_loops(code: str) -> list[tuple[str, int, str, list[str], bool, str]]:
+    """Every while / do-while / for loop of the driver: (function, line, loop head as written,
+    registers read in its condition or body, bounded, whole loop text). Bounded: some variable of the loop is
+    both stepped (++, --, += / -= a constant) and compared, or it is a for loop with a
+    condition and a step. Comments are blanked first so line numbers stay exact."""
+    clean = _blank_comments(code)
+    out = []
+    for fn, text in _func_defs(clean).items():
+        base = clean.find(text)
+        for m in _LOOP_KW.finditer(text):
+            kw, j = m.group(1), m.end()
+            if kw == "do":
+                if text[j] != "{":
+                    continue
+                end = _match_close(text, j)
+                t = re.match(r"\s*while\s*\(", text[end:])
+                if not t:
+                    continue
+                c0 = end + t.end() - 1
+                cond, whole = text[c0:_match_close(text, c0)], text[m.start():_match_close(text, c0)]
+                head = f"do {{ ... }} while {' '.join(cond.split())};"
+            else:
+                if text[j] != "(":
+                    continue
+                c1 = _match_close(text, j)
+                cond = text[j:c1]
+                k = c1 + len(text[c1:]) - len(text[c1:].lstrip())
+                if k < len(text) and text[k] == ";":   # do-loop tail (or empty body): skip
+                    continue
+                stop = _match_close(text, k) if k < len(text) and text[k] == "{" else text.find(";", k) + 1
+                whole = text[m.start():stop]
+                head = f"{kw} {' '.join(cond.split())}"
+            regs = list(dict.fromkeys(_POLL_READ.findall(whole)))
+            stepped = set(re.findall(r"(?:\+\+|--)\s*([A-Za-z_]\w*)|([A-Za-z_]\w*)\s*(?:\+\+|--|[-+]=\s*\d)",
+                                     whole))
+            stepped = {a or b for a, b in stepped}
+            compared = set(re.findall(r"([A-Za-z_]\w*)\s*(?:<=?|>=?|[!=]=)(?!=)", whole)) | set(
+                re.findall(r"(?:<=?|>=?|[!=]=)\s*([A-Za-z_]\w*)", whole))
+            bounded = bool(stepped & compared) or (kw == "for" and cond.count(";") == 2
+                                                   and all(p.strip() for p in cond[1:-1].split(";")[1:]))
+            line = clean[:base + m.start()].count("\n") + 1
+            out.append((fn, line, head, regs, bounded, whole))
+    return out
+
+
+def _mock_flag_sets(component: str) -> list[tuple[str, str, str]]:
+    """(flag constants, header register name, mode) for each place the test's mock raises
+    status bits: `x |= FLAG_A | FLAG_B;` followed by `regs[REG] = ...`, under the nearest
+    `== ..._MODE_...` test. Read from hal/mock/mock_<c>.c, so nothing is hard-coded here."""
+    src_f, hdr_f = ROOT / f"hal/mock/mock_{component}.c", ROOT / f"hal/mock/mock_{component}.h"
+    if not component or not src_f.exists():
+        return []
+    src = re.sub(r"/\*.*?\*/|//[^\n]*", "", src_f.read_text(), flags=re.S)
+    alias = dict(re.findall(r"#\s*define\s+(\w+)\s+([A-Za-z_]\w*)\s*$",
+                            hdr_f.read_text() if hdr_f.exists() else "", re.M))
+    out = []
+    for m in re.finditer(r"\|=\s*([A-Z_][A-Z0-9_]*(?:\s*\|\s*[A-Z_][A-Z0-9_]*)*)\s*;\s*[\w.\->]*regs\s*\[\s*(\w+)\s*\]\s*=",
+                         src):
+        flags = " | ".join(f.strip() for f in m.group(1).split("|"))
+        reg = alias.get(m.group(2), m.group(2))
+        mode = re.findall(r"==\s*([A-Z_]\w*MODE_\w+)", src[:m.start()])
+        item = (flags, reg, mode[-1] if mode else "")
+        if item not in out:
+            out.append(item)
+    return out
 
 
 def _timeout_report(partial: str, code: str, component: str) -> str:
     """A bare "timed out" cost whole attempts: the model could not tell which function
     hung. Name the test that never returned (the one after the last [PASS]/[FAIL] line,
-    in the order of the test table), the driver's unbounded loops, and the header
-    constants for the registers those functions read under invented names."""
+    in the order of the test table), the driver's unbounded polling loops, and the header
+    constants for the registers those functions read under invented names.
+
+    Campaign #4 (SX1272, 19 hangs: tx_packet 8, rx_packet_success 7, set_mode 4): only the
+    7 `while (1)` loops were listed; 12 were `do { rd(..) } while (!(flags & BIT));` or
+    `while (rd(..) != 0 || !(flags & BIT))`, and 12 of the 19 polled RegIrqFlagsMask (a
+    configuration register the mock never changes) instead of RegIrqFlags. Every loop that
+    reads a register without an iteration bound is now quoted with its line, and the
+    register/bits the mock really raises (parsed from hal/mock/mock_<c>.c) are stated."""
     tf = ROOT / f"tests/{component}/test_{component}.c"
     order = re.findall(r'\{\s*"(\w+)"\s*,\s*test_\w+\s*\}', tf.read_text()) if tf.exists() else []
     done = set(re.findall(r"^\[(?:PASS|FAIL)\] (\w+)", partial, re.M))
@@ -1921,44 +2226,63 @@ def _timeout_report(partial: str, code: str, component: str) -> str:
     msg = (f"[HANG] {hung}: TESTS TIMED OUT after 10 s, the program never returned from this "
            "test; the tests after it did not run.\n" if hung else
            "TESTS TIMED OUT after 10 s (infinite loop? e.g. polling a status bit forever).\n")
-    loops, read = [], []
-    for name, body in _func_defs(code).items():
-        for m in _UNBOUNDED.finditer(body):
-            line = code[:code.find(body) + m.start()].count("\n") + 1
-            loops.append(f"  {name}() at {component}.c:{line}: {m.group(0)}")
-            read += [r for r in _READ_ARG.findall(body) if r not in read]
+    header_f = ROOT / f"specs/{component}.h"
+    header = header_f.read_text() if header_f.exists() else ""
+    consts = _reg_consts(code, component)
+    sets = _mock_flag_sets(component)
+    val = lambda n: f" (0x{consts[n]:02X})" if n in consts else ""
+    reg_val = lambda r: consts.get(r, int(r, 16) if r.startswith(("0x", "0X")) else None)
+    flag_regs = sorted({r for _, r, _ in sets})
+    flag_bits = {f.strip() for fs, _, _ in sets for f in fs.split("|")}
+    raised = 0
+    for f in flag_bits:
+        raised |= consts.get(f, 0)
+    lo, hi = min(flag_bits, default=""), max(flag_bits, default="")
+    prefix = lo[:next((i for i, (x, y) in enumerate(zip(lo, hi)) if x != y), len(lo))] if lo != hi else ""
+    prefix = prefix[:prefix.rfind("_") + 1] if "_" in prefix else ""
+    loops, read, notes = [], [], []
+    for fn, line, head, regs, bounded, whole in _poll_loops(code):
+        forever = bool(_UNBOUNDED.match(head.replace("do { ... } ", "")))   # while (1), for (;;)
+        if bounded or not (regs or forever):
+            continue
+        what = ("reads " + ", ".join(regs) if regs else "reads no register")
+        loops.append(f"  {fn}() at {component}.c:{line}: {_clip_stmt(head, 140)}   <- {what}, no iteration bound")
+        read += [r for r in regs if r not in read]
+        # a wait for status bits: header bit constants of the mock's family, or a literal mask
+        bits = [consts[n] for n in re.findall(r"\b[A-Za-z_]\w*\b", whole)
+                if prefix and n.startswith(prefix) and n in consts]
+        bits += [int(b, 16) for b in re.findall(r"&\s*\(?\s*(0[xX][0-9A-Fa-f]+)", whole)]
+        if not sets or not (bits or re.search(r"&\s*\(\s*1[uU]?\s*<<", whole)):
+            continue
+        on_flags = [r for r in regs if reg_val(r) in {consts.get(x) for x in flag_regs}]
+        if regs and not on_flags:
+            notes.append(f"  {fn}() at {component}.c:{line} waits for a status bit but reads "
+                         f"{', '.join(r + val(r) for r in regs)}, a register in which the bit never "
+                         f"appears: read {', '.join(r + val(r) for r in flag_regs)} instead.")
+        elif on_flags and bits and raised and not any(b & raised for b in bits):
+            notes.append(f"  {fn}() at {component}.c:{line} waits for bit(s) "
+                         f"{', '.join(f'0x{b:02X}' for b in sorted(set(bits)))} of {on_flags[0]}, which "
+                         "nothing raises in these tests: do not wait for any other bit (no wait is needed "
+                         "after a plain mode change).")
     if loops:
-        msg += "Unbounded loops in your driver (they spin forever if the awaited bit never appears):\n" + "\n".join(loops) + "\n"
-    msg += ("A status bit that never appears means you read the wrong register or bit: use the "
-            "header's register and bit constants. Bound every wait with a retry counter and return "
-            "an error code when it runs out; never write while (1).\n")
-    header = ROOT / f"specs/{component}.h"
+        msg += ("Polling loops WITHOUT an iteration bound in your driver (each spins forever if the "
+                "awaited bit never appears):\n" + "\n".join(loops[:6]) + "\n")
+    msg += ("Give every wait a bounded iteration count (e.g. `for (int i = 0; i < 1000; i++) { read; "
+            "if (bit set) break; }`) and return an error/timeout code when it runs out; never write "
+            "while (1). A status bit that never appears means you read the wrong register or bit: "
+            "use the header's register and bit constants.\n")
+    if sets:
+        msg += ("In the test harness, status bits appear ONLY here (from the test's mock): "
+                + "; ".join(f"{f} in {r}{val(r)}" + (f" once the mode is set to {md}" if md else "")
+                            for f, r, md in sets)
+                + ". Nothing else ever sets a bit, so poll exactly that register for that bit.\n")
+        if notes:
+            msg += "\n".join(notes[:4]) + "\n"
     own = set(re.findall(r"^\s*#\s*define\s+(\w+)", code, re.M))
-    renames = _header_names_for([r for r in read if r in own], header.read_text() if header.exists() else "")
+    renames = _header_names_for([r for r in read if r in own], header)
     if renames:
         msg += "Registers those functions read through your own #defines; the header's names are:\n" + "\n".join(renames) + "\n"
     return msg + (("Test output before the hang:\n" + partial.strip() + "\n") if partial.strip() else "")
-
-
-def _bounds_hints(test_output: str, code: str) -> str:
-    """Spell out a sanitizer out-of-bounds report: quote the offending line and say the
-    buffer is too short. The raw UBSan line alone was ignored by an 8B model (it resent
-    the same 24-byte burst read indexed up to [32] three times)."""
-    lines = code.splitlines()
-    seen, hints = set(), []
-    for ln, idx, typ, size in re.findall(
-            r"\.c:(\d+):\d+: runtime error: index (\d+) out of bounds for type '([^'\[]+)\[(\d+)\]'",
-            test_output):
-        if ln in seen:
-            continue
-        seen.add(ln)
-        src = lines[int(ln) - 1].strip() if 0 < int(ln) <= len(lines) else ""
-        hints.append(f"- Line {ln}: `{src}` reads index {idx} of an array of only {size} "
-                     f"elements ({typ.strip()}[{size}]): valid indexes are 0..{int(size) - 1}. "
-                     "Those bytes were never read from the chip. Either enlarge the buffer AND the "
-                     "read length, or (if the datasheet puts these bytes at another register "
-                     "address) read them with a separate read from that address.")
-    return ("OUT-OF-BOUNDS ACCESS (this is what crashed):\n" + "\n".join(hints[:4]) + "\n") if hints else ""
 
 
 def _clip(out: str, limit: int) -> str:
@@ -2378,26 +2702,15 @@ _LAYOUT_ROW = re.compile(r"(0x[0-9A-Fa-f]{2}(?:\[\d:\d\])?(?:\s*/\s*0x[0-9A-Fa-f
                          r"\s*([A-Za-z_]\w*)\s*([^\n]*)\n\s*((?:un)?signed (?:short|char)|u?int\d+_t)")
 
 
-def _layout_hints(test_output: str, code: str, component: str, cfg: Config | None) -> str:
-    """Quote the datasheet's register->field table when fields stored in it come out wrong.
-
-    qwen3:14b read the BME280 trimming words as ONE 32-byte burst from 0x88 (they are two
-    blocks, 0x88..0xA1 and 0xE1..0xE7), enlarged the buffer by one byte per attempt to dodge
-    ASan (4 attempts) and combined MSB-first. Generic: the table rows are parsed from the
-    page that lists the failing field names; contiguous addresses become burst reads."""
+def _layout_table(component: str, cfg: Config | None) -> tuple[dict | None, list]:
+    """The datasheet page with the largest register->field table (>= 4 rows), and its rows
+    (address text, field, bits, C type)."""
     if cfg is None:
-        return ""
+        return None, []
     try:
         pages = json.loads((cfg.path("data_dir") / "pages" / f"{component}.json").read_text())
     except (OSError, ValueError):
-        return ""
-    bad = set()
-    for l in _FAIL_RE.findall(test_output):
-        bad |= set(re.findall(r"\b([A-Za-z_]\w*?\d*)\b", l))
-    src = code.splitlines()
-    for ln in re.findall(r"\.c:(\d+):\d+: runtime error: index \d+ out of bounds", test_output):
-        if 0 < int(ln) <= len(src):
-            bad |= set(re.findall(r"\b[A-Za-z_]\w*\b", src[int(ln) - 1]))
+        return None, []
     best, rows = None, []
     for i, pg in enumerate(pages):
         if "appendix" in (pg.get("section") or "").lower():
@@ -2406,8 +2719,26 @@ def _layout_hints(test_output: str, code: str, component: str, cfg: Config | Non
         r = _LAYOUT_ROW.findall(text)
         if len(r) >= 4 and len(r) > len(rows):
             best, rows = pg, r
+    return best, rows
+
+
+def _layout_hints(test_output: str, code: str, component: str, cfg: Config | None) -> str:
+    """Quote the datasheet's register->field table when fields stored in it come out wrong.
+
+    qwen3:14b read the BME280 trimming words as ONE 32-byte burst from 0x88 (they are two
+    blocks, 0x88..0xA1 and 0xE1..0xE7), enlarged the buffer by one byte per attempt to dodge
+    ASan (4 attempts) and combined MSB-first. Generic: the table rows are parsed from the
+    page that lists the failing field names; contiguous addresses become burst reads."""
+    best, rows = _layout_table(component, cfg)
     if not best:
         return ""
+    bad = set()
+    for l in _FAIL_RE.findall(test_output):
+        bad |= set(re.findall(r"\b([A-Za-z_]\w*?\d*)\b", l))
+    src = code.splitlines()
+    for ln in re.findall(r"\.c:(\d+):\d+: runtime error: index \d+ out of bounds", test_output):
+        if 0 < int(ln) <= len(src):
+            bad |= set(re.findall(r"\b[A-Za-z_]\w*\b", src[int(ln) - 1]))
     names = {f for _, f, _, _ in rows}
     hit = {b for b in bad if b in names} | {f for f in names
                                             if any(b and f.startswith(b) for b in bad if re.match(r"\w+_[A-Z]$", b))}
@@ -2446,9 +2777,14 @@ def _layout_hints(test_output: str, code: str, component: str, cfg: Config | Non
                                       if len(b) >= 2 and f.endswith(b)}))
 
 
-_BUS_FILL = re.compile(r"\b(?:rd|hal_\w+_read)\s*\(\s*[^,()]+,\s*(\w+)\s*,\s*"
-                       r"(&\s*)?(\w+)(?:\s*\[\s*(\d+)\s*\])?\s*(?:,\s*(\d+)\s*)?\)")
+# rd(), hal_*_read() and the driver's own one-level wrappers (read_block, read_bytes, ...);
+# the length may be `sizeof(buf)`: every out-of-bounds record of campaign #4 read its
+# calibration block with `sizeof calib_data`, and the map below then never appeared
+_BUS_FILL = re.compile(r"\b(?:rd|\w*[Rr]ead\w*)\s*\(\s*[^,()]+,\s*(\w+)\s*,\s*"
+                       r"(&\s*)?(\w+)(?:\s*\[\s*(\d+)\s*\])?\s*"
+                       r"(?:,\s*(\d+|sizeof\s*\(\s*\w+\s*\)|sizeof\s+\w+)\s*)?\)")
 _FIELD_SET = re.compile(r"(?:->|\.)\s*(\w+)\s*=(?!=)([^;]*);")
+_BYTE_ARRAY = re.compile(r"\b(?:u?int8_t|(?:unsigned\s+|signed\s+)?char)\s+(\w+)\s*\[\s*(\d+)\s*\]")
 
 
 def _reg_consts(code: str, component: str) -> dict[str, int]:
@@ -2468,11 +2804,17 @@ def _buffer_regs(body: str, consts: dict[str, int],
     regs: dict[str, dict[int, int]] = {}
     sizes: dict[str, int] = {}
     clash = set()
+    declared = {n: int(v) for n, v in _BYTE_ARRAY.findall(body)}
     for m in _BUS_FILL.finditer(body):
         reg, amp, var, off, n = m.groups()
         base = int(reg, 0) if re.fullmatch(r"0x[0-9A-Fa-f]+|\d+", reg) else consts.get(reg)
         if base is None:
             continue
+        if n and n.startswith("sizeof"):   # sizeof(buf): the declared element count of buf
+            name = re.search(r"(\w+)\s*\)?$", n).group(1)
+            if name not in declared:
+                continue
+            n = declared[name]
         off, n = int(off or 0), int(n or 1)
         slot = regs.setdefault(var, {})
         for k in range(n):
@@ -2635,6 +2977,118 @@ def _index_map_hints(code: str, rows: list, component: str, wrong: set | None = 
             f"Each statement below is in your driver {WRONG_MARK}:\n"
             + "\n".join(dict.fromkeys(notes))
             + "\nFix each listed field so it uses exactly the bytes of the table's registers.\n")
+
+
+def _layout_blocks(rows: list) -> list[tuple[int, int]]:
+    """Contiguous register blocks of a layout table (gaps of more than 2 registers split)."""
+    addrs = sorted({int(a, 16) for a0, *_ in rows for a in re.findall(r"0x([0-9A-Fa-f]{2})", a0)})
+    blocks, s = [], addrs[0] if addrs else None
+    for a, b in zip(addrs, addrs[1:] + [None]):
+        if b is None or b - a > 2:
+            blocks.append((s, a))
+            s = b
+    return blocks
+
+
+def _oob_map(line: str, body: str, idx: int, size: int, component: str, code: str,
+             rows: list) -> tuple[str, bool]:
+    """For an out-of-bounds index on `line` (in function text `body`, up to that line): the
+    register each byte of the overrun buffer holds, and for a layout-table field assigned on
+    the line, the (buffer, index) that holds its register. The flag is True when the right
+    fix is to read the field's whole datasheet block (the read starts there, stops short)."""
+    consts = _reg_consts(code, component)
+    regs, sizes = _buffer_regs(body, consts, reuse=True)
+    refs = [(v, _const_index(i)) for v, i in _BUF_REF.findall(line.split("=", 1)[-1]) if i]
+    cand = [v for v, i in refs if v in regs and i == idx] or [v for v, _ in refs if v in regs]
+    out = []
+    if cand:
+        v = cand[0]
+        slot = regs[v]
+        start = slot.get(0)
+        if start is not None and all(slot.get(k) == start + k for k in range(sizes[v])):
+            out.append(f"  `{v}` is filled by your read of {sizes[v]} bytes starting at register "
+                       f"0x{start:02X}: {v}[i] = register 0x{start:02X}+i ({v}[0] = 0x{start:02X} .. "
+                       f"{v}[{sizes[v] - 1}] = 0x{start + sizes[v] - 1:02X}). {v}[{idx}] would be "
+                       f"register 0x{start + idx:02X}, which that read does not fetch.")
+        else:
+            out.append(f"  your reads fill {_buffer_spans(v, slot)}; {v}[{idx}] is not filled by any read.")
+    fm = _FIELD_SET.search(line)
+    want = {f: sorted(int(a, 16) for a in re.findall(r"0x([0-9A-Fa-f]{2})", a0)) for a0, f, _, _ in rows}
+    if fm and fm.group(1) in want:
+        field, places, missing = fm.group(1), [], []
+        for a in want[field]:
+            at = sorted((v != (cand[0] if cand else None), v, k)
+                        for v, ks in regs.items() for k, r in ks.items() if r == a)
+            if at:
+                places.append(f"register 0x{a:02X} = {at[0][1]}[{at[0][2]}]")
+            else:
+                missing.append(a)
+                places.append(f"register 0x{a:02X} = not fetched by any of your reads")
+        out.append(f"  The datasheet table puts {field} at "
+                   + " / ".join(f"0x{a:02X}" for a in want[field]) + f": {', '.join(places)}.")
+        if missing:
+            blk = next(((s, e) for s, e in _layout_blocks(rows) if s <= missing[0] <= e), None)
+            if blk and cand and regs[cand[0]].get(0) == blk[0]:
+                out.append(f"  `{cand[0]}` starts at the first register of the datasheet block "
+                           f"0x{blk[0]:02X}..0x{blk[1]:02X} but stops short: read that whole block "
+                           f"({blk[1] - blk[0] + 1} bytes, declare `{cand[0]}` with {blk[1] - blk[0] + 1} "
+                           f"elements) - the datasheet length, not one more byte per crash - and take "
+                           f"0x{missing[0]:02X} from {cand[0]}[{missing[0] - blk[0]}].")
+                return "\n".join(out), True
+            out.append("  Add a separate read for it" + (
+                f": the datasheet block 0x{blk[0]:02X}..0x{blk[1]:02X} ({blk[1] - blk[0] + 1} bytes) into "
+                f"its own buffer, indexed from 0 (buf[i] = register 0x{blk[0]:02X}+i)." if blk else "."))
+        else:
+            out.append(f"  Use exactly those elements for {field}.")
+    return "\n".join(out), False
+
+
+def _bounds_hints(test_output: str, code: str, component: str = "", cfg: Config | None = None) -> str:
+    """Spell out a sanitizer out-of-bounds report: quote the offending line, give the
+    register each byte of the buffer holds and, for a field of the datasheet's layout
+    table, where its register really is. The raw UBSan line alone was ignored by an 8B
+    model (it resent the same 24-byte burst read indexed up to [32] three times); the old
+    "enlarge the buffer AND the read length" was followed one byte per crash in campaign
+    #4 (dig_H3 = calib_data[25] of the 25-byte 0x88 read -> [26] -> [27], dig_H6 =
+    calib2[7] of the 7-byte 0xE1 read, though 0xE7 already was calib2[6])."""
+    lines = code.splitlines()
+    rows = _layout_table(component, cfg)[1] if component else []
+    funcs = [(code.find(t), t) for t in _func_defs(code).values()]
+    found = re.findall(r"\.c:(\d+):\d+: runtime error: index (\d+) out of bounds for type "
+                       r"'([^'\[]+)\[(\d+)\]'", test_output)
+    for fn, ln in re.findall(r"^Your driver crashed in (\w+)\(\) at \w+\.c:(\d+)", test_output, re.M):
+        src = lines[int(ln) - 1] if 0 < int(ln) <= len(lines) else ""
+        body = _func_defs(code).get(fn, "")
+        sizes = {n: int(v) for n, v in _ARRAY_DECL.findall(body)}
+        for v, i in _BUF_REF.findall(src):
+            k = _const_index(i) if i else None
+            if v in sizes and k is not None and k >= sizes[v]:
+                found.append((ln, str(k), "array", str(sizes[v])))
+                break
+    seen, hints = set(), []
+    for ln, idx, typ, size in found:
+        if ln in seen:
+            continue
+        seen.add(ln)
+        no = int(ln)
+        src = lines[no - 1].strip() if 0 < no <= len(lines) else ""
+        h = (f"- Line {ln}: `{src}` uses index {idx} of an array of only {size} elements "
+             f"(valid indexes 0..{int(size) - 1}).")
+        pos = sum(len(l) + 1 for l in lines[:no - 1])
+        body = next((t for s, t in funcs if s <= pos < s + len(t)), "")
+        if body:
+            upto = body[:pos - code.find(body)]
+            m, whole_block = _oob_map(src, upto, int(idx), int(size), component, code, rows)
+            if m:
+                h += "\n" + m
+            if whole_block:
+                hints.append(h)
+                continue
+        h += (f"\n  Do NOT enlarge the buffer to make index {idx} valid: compute the index from the "
+              "register address (index = register - first register of that read), and fetch a "
+              "register that no read covers with its own read.")
+        hints.append(h)
+    return ("OUT-OF-BOUNDS ACCESS (this is what crashed):\n" + "\n".join(hints[:3]) + "\n") if hints else ""
 
 
 _RAW_ROW = re.compile(r"(0x[0-9A-Fa-f]{2})(?:[ \t]*\(bits?([\d, ]+)\))?[ \t]*\n\s*\w+\[\d+:\d+\][ \t]*\n\s*"
@@ -3767,6 +4221,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         code, restored = _restore_missing(_strip_comments(m.group(1)), prev_code, list(api))
         code, retyped = _fix_signatures(code, api)
         code, grown = _grow_arrays(code)
+        code, dropped = _drop_invented_stores(code, header)
         if not (truncated or restored):   # a complete file: the size of the next answer
             answer_tokens = ec
         # the history shows the file as tested (comment-free, complete, header prototypes),
@@ -3786,13 +4241,14 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 "You resent the SAME code as your previous attempt (only comments changed), "
                 "so it fails with the SAME errors. You must change the code itself.\n"
                 + ("\n".join(h for h in (_stall_hints(prev_out, component),
-                                          _bounds_hints(prev_out, prev_code).rstrip(),
+                                          _bounds_hints(prev_out, tested(), component, cfg).rstrip(),
                                           _short_read_hints(prev_out, prev_code, component, header).rstrip(),
                                           _byteswap_hints(prev_out, prev_code).rstrip(),
                                           _register_coverage_hints(prev_out, prev_code, header).rstrip(),
                                           _raw_data_hints(prev_out, prev_code, component, cfg).rstrip(),
                                           _layout_hints(prev_out, prev_code, component, cfg).rstrip(),
                                           _dig_h_hints(prev_out, component).rstrip(),
+                                          _shift_overflow_hints(prev_out, prev_code).rstrip(),
                                           _formula_hints(prev_out, component, cfg, header, prev_code).rstrip(),
                                           _offset_hints(prev_out, prev_code, contract,
                                                         component).rstrip(),
@@ -3855,6 +4311,9 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             out = _clip(head + "\nNOTE: the harness changed the return/parameter types of "
                    + ", ".join(retyped) + " to the exact header prototypes (your parameter names "
                    "kept). Copy the header prototypes exactly.\n" + rest, MAX_FEEDBACK_CHARS)
+        if dropped:   # after the first line, the run's result signature
+            head, _, rest = out.partition("\n")
+            out = _clip(head + "\n" + _dropped_stores_note(dropped) + rest, MAX_FEEDBACK_CHARS)
         if grown:
             head, _, rest = out.partition("\n")
             out = _clip(head + "\nNOTE: these arrays were declared too small for your own code "
@@ -3897,13 +4356,14 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             pf = _persistent_fails(o, streaks, contract, component)
             hs = [h for h in (
                 _lost_pass_hints(o, prev_code, passed),
-                _bounds_hints(o, prev_code),
+                _bounds_hints(o, tested(), component, cfg),
                 _short_read_hints(o, own_code, component, header),
                 _byteswap_hints(o, prev_code),
                 _register_coverage_hints(o, own_code, header),
                 _raw_data_hints(o, prev_code, component, cfg),
                 _layout_hints(o, prev_code, component, cfg),
                 _dig_h_hints(o, component),
+                _shift_overflow_hints(o, prev_code),
                 _formula_hints(o, component, cfg, header, prev_code),
                 _offset_hints(o, prev_code, contract, component),
                 _overflow_hints(tested(), header, 3, out) if not whole else "",   # scan the FULL output: _focus_view cuts the UBSan lines that appear after RESULT
