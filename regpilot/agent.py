@@ -149,6 +149,21 @@ Rules:
   comments; write the formulas directly as C code. Keep the file compact (about 200 lines)."""
 
 
+def _keep_best(run_dir: Path, component: str, res, best) -> None:
+    """End of run: record the best attempt (max score) in the result; when the run failed, the final
+    <component>.c is the code of that attempt, not whatever was tested last (9 of 66 runs ended on
+    a worse version than their best)."""
+    if res.success or not best:
+        if res.success:
+            res.best_attempt, res.best_tests = res.attempts, res.tests
+        return
+    _, att, code, out = best
+    res.best_attempt, res.best_tests = att, _result_line(out)
+    if not re.search(rf'#\s*include\s*[<"]{component}\.h[>"]', code):
+        code = f'#include "{component}.h"\n' + code
+    (run_dir / f"{component}.c").write_text(_inject_helpers(code, component))
+
+
 BUS = {"bme280": "I2C", "sx1272": "SPI"}  # bus wiring of each harness mock
 
 
@@ -166,6 +181,8 @@ class RunResult:
     tokens_gen: int = 0
     llm_seconds: float = 0.0
     tool_calls: dict = field(default_factory=dict)
+    best_attempt: int = 0     # attempt with the best score (tests, checks); the final <c>.c when not success
+    best_tests: str = ""      # its RESULT line
 
 
 class Harness:
@@ -209,9 +226,10 @@ class Harness:
         # attempts of a run that had already compiled: respell the sure ones and retry
         self.renames = {}
         if cp.returncode != 0:
-            self.renames = _sure_renames(
-                sorted(set(re.findall(r"[‘'](\w+)[’'] undeclared", cp.stderr))),
-                (ROOT / f"specs/{self.c}.h").read_text())
+            undeclared = sorted(set(re.findall(r"[‘'](\w+)[’'] undeclared", cp.stderr)))
+            hdr_text = (ROOT / f"specs/{self.c}.h").read_text()
+            self.renames = _case_renames(undeclared, hdr_text)
+            self.renames.update(_sure_renames([n for n in undeclared if n not in self.renames], hdr_text))
             if self.renames:
                 code = _apply_renames(code, self.renames)
                 src.write_text(code)
@@ -220,6 +238,15 @@ class Harness:
                 inc_note += ("NOTE: these names do not exist; the harness replaced them with the "
                              "header constants: " + ", ".join(f"{a} -> {b}" for a, b in self.renames.items())
                              + ". Use the header names from now on.\n")
+        if cp.returncode != 0:
+            code, declared = _declare_ret(cp.stderr, code)
+            if declared:
+                src.write_text(code)
+                (self.run_dir / f"{self.c}.attempt{attempt}.c").write_text(code)
+                cp = subprocess.run(cmd, capture_output=True, text=True)
+                inc_note += ("NOTE: 'ret' was used without a declaration in " + ", ".join(declared)
+                             + "; the harness inserted `int ret;` at the top of the function. "
+                             "Declare your variables yourself from now on.\n")
         if cp.returncode != 0:
             code, fixed = _drop_stray_parens(cp.stderr, code)
             if fixed:
@@ -285,6 +312,9 @@ class Harness:
         warn = [l for l in cp.stderr.splitlines() if "warning" in l][:5]
         if warn:
             out += "\nCOMPILER WARNINGS:\n" + "\n".join(warn)
+        if not ok:   # static check, before any hint of the run: the write order of set_config
+            order = _write_order_hints(code, self.c)
+            inc_note = (order + "\n" if order else "") + inc_note
         if not ok:   # a wrapped product gives wrong register values with no compiler warning
             inc_note = _overflow_hints(code, (ROOT / f"specs/{self.c}.h").read_text(), 4, out) + inc_note
         if inc_note:   # kept within the budget: long test output must not cut the notes
@@ -960,11 +990,19 @@ def _fix_signatures(code: str, protos: dict[str, str]) -> tuple[str, list[str]]:
     return code, sorted(set(fixed))
 
 
-def _sampling_options(cfg) -> dict:
+def _stall_limit(cfg) -> int:
+    """Warnings tolerated before a resent-code run is aborted. At temperature 0 the model is
+    deterministic, so the 2nd resend is final; with sampling a new seed gives a new answer."""
+    return 3 if cfg.temperature > 0 else 2
+
+
+def _sampling_options(cfg, stalls: int = 0) -> dict:
     """Ollama options. temperature 0 = greedy (seed irrelevant); temperature > 0 uses
     Qwen3's recommended non-thinking sampling (top_p 0.8, top_k 20) so that the seed
     actually changes the trajectory in repeated-run success-rate campaigns."""
-    opts = {"temperature": cfg.temperature, "seed": cfg.seed, "num_ctx": cfg.num_ctx,
+    # after a resent answer (stalls > 0) another seed: seed + stalls (temperature > 0 only)
+    seed = cfg.seed + (stalls if cfg.temperature > 0 else 0)
+    opts = {"temperature": cfg.temperature, "seed": seed, "num_ctx": cfg.num_ctx,
             "num_predict": NUM_PREDICT, "repeat_penalty": 1.05, "repeat_last_n": 128}
     if cfg.temperature > 0:
         opts.update(top_p=0.8, top_k=20)
@@ -1306,6 +1344,97 @@ def _apply_renames(code: str, renames: dict[str, str]) -> str:
         return code
     pat = re.compile(r"\b(" + "|".join(map(re.escape, renames)) + r")\b")
     return pat.sub(lambda m: renames[m.group(1)], code)
+
+
+def _case_renames(names: list[str], header: str) -> dict[str, str]:
+    """Undeclared names that are an existing header identifier up to letter case only
+    (`fr_lsB` for `fr_lsb`, `Sx1272_REG_VERSION`): the one sure spelling, always renamed."""
+    idents = set(re.findall(r"\b[A-Za-z_]\w*\b", header))
+    out = {}
+    for n in names:
+        cands = {i for i in idents if i.lower() == n.lower() and i != n}
+        if len(cands) == 1:
+            out[n] = cands.pop()
+    return out
+
+
+def _declare_ret(stderr: str, code: str) -> tuple[str, list[str]]:
+    """gcc says `'ret' undeclared` inside a function: the model used the usual status variable
+    without declaring it (14B/4B runs, 66-run analysis). Insert `int ret;` at the top of every
+    such function; returns (new code, names of the functions fixed)."""
+    fns, cur = [], ""
+    for l in stderr.splitlines():
+        m = re.search(r"In function [‘'](\w+)[’']", l)
+        if m:
+            cur = m.group(1)
+        elif cur and re.search(r"error: [‘']ret[’'] undeclared", l) and cur not in fns:
+            fns.append(cur)
+    fixed = []
+    for fn in fns:
+        for m in _FUNC_HEAD.finditer(code):
+            if m.group(1) == fn:
+                code = code[:m.end()] + "\n    int ret;" + code[m.end():]
+                fixed.append(fn)
+                break
+    return code, fixed
+
+
+_BME_WRITE = re.compile(r"\b(?:wr|hal_i2c_write)\s*\(\s*[^,()]+,\s*(\w+)\s*,")
+
+
+def _write_order_hints(code: str, component: str) -> str:
+    """Static check of bme280_set_config: ctrl_hum (0xF2) only takes effect after a write to
+    ctrl_meas (0xF4), so it must be written first; a failed bus write must return BME280_E_BUS."""
+    if component != "bme280":
+        return ""
+    body = _func_defs(code).get("bme280_set_config")
+    if not body:
+        return ""
+    consts = _reg_consts(code, component)
+    regs = []   # (register, position, call text, whole statement)
+    for m in _BME_WRITE.finditer(body):
+        tok = m.group(1)
+        reg = int(tok, 0) if re.fullmatch(r"0[xX][0-9A-Fa-f]+|\d+", tok) else consts.get(tok)
+        if reg in (0xF2, 0xF4):
+            start = max(body.rfind(";", 0, m.start()), body.rfind("{", 0, m.start()),
+                        body.rfind("}", 0, m.start())) + 1
+            regs.append((reg, m.start(), tok, body[start:m.start()].strip()))
+    out = []
+    first = {}
+    for reg, pos, *_ in regs:
+        first.setdefault(reg, pos)
+    if 0xF2 in first and 0xF4 in first and first[0xF4] < first[0xF2]:
+        out.append("- bme280_set_config writes ctrl_meas (0xF4) BEFORE ctrl_hum (0xF2). The datasheet "
+                   "says changes to ctrl_hum only take effect after a write to ctrl_meas: write ctrl_hum "
+                   "(0xF2, osrs_h) FIRST, then ctrl_meas (0xF4, osrs_t << 5 | osrs_p << 2 | mode).")
+    if any(not prefix for _, _, _, prefix in regs):
+        out.append("- a bus write of bme280_set_config whose result is ignored: when a write fails, "
+                   "return BME280_E_BUS (e.g. `if (wr(addr, 0xF2, h)) return BME280_E_BUS;`).")
+    return "\n".join(out)
+
+
+_DIG_H_FAIL = re.compile(r"dig_H([456])\b[^\n]*\bgot\b|dig_H[1-6]/H[1-6][^\n]*\bgot\b")
+
+DIG_H_SNIPPET = (
+    "DATASHEET CODE for the packed humidity calibration (E4..E7 = the bytes of registers "
+    "0xE4..0xE7 as uint8_t; the cast to int8_t BEFORE the shift sign-extends the high byte):\n"
+    "```c\n"
+    "dig_H4 = (int16_t)(((int16_t)(int8_t)E4 << 4) | (E5 & 0x0F));\n"
+    "dig_H5 = (int16_t)(((int16_t)(int8_t)E6 << 4) | (E5 >> 4));\n"
+    "dig_H6 = (int8_t)E7;\n"
+    "```\n")
+
+
+def _dig_h_hints(test_output: str, component: str) -> str:
+    """Exact datasheet code for dig_H4/H5/H6 when the calibration test fails on one of them
+    (nibble-packed fields small models keep getting wrong, with or without a sign)."""
+    if component != "bme280":
+        return ""
+    fails = [m.group(0) for m in re.finditer(r"^\s*FAIL test_calibration_words:[^\n]*$",
+                                           test_output, re.M)]
+    if not any(re.search(r"dig_H[456]\b", l) for l in fails):
+        return ""
+    return DIG_H_SNIPPET
 
 
 _STRING_H = {"memcpy", "memset", "memcmp", "memmove", "strlen", "strcmp", "strncmp", "strcpy", "strncpy"}
@@ -3523,7 +3652,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
         try:
             for ch in client.chat(model=cfg.model, messages=messages, tools=tools_now, stream=True,
                                   **_think_kw(cfg.model),
-                                  options=_sampling_options(cfg)):
+                                  options=_sampling_options(cfg, stalls)):
                 last = ch
                 chunks += 1
                 t_first = t_first or time.perf_counter()
@@ -3649,7 +3778,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
             # stuck. Warn once with targeted hints, abort if it resends it again.
             stalls += 1
             res.tool_calls["stalls"] = stalls
-            if stalls >= 2:
+            if stalls >= _stall_limit(cfg):
                 say("   same code resent again after warning -> aborting run (stalled)")
                 break
             say("   same code as previous attempt -> not re-tested, warning model")
@@ -3663,6 +3792,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                                           _register_coverage_hints(prev_out, prev_code, header).rstrip(),
                                           _raw_data_hints(prev_out, prev_code, component, cfg).rstrip(),
                                           _layout_hints(prev_out, prev_code, component, cfg).rstrip(),
+                                          _dig_h_hints(prev_out, component).rstrip(),
                                           _formula_hints(prev_out, component, cfg, header, prev_code).rstrip(),
                                           _offset_hints(prev_out, prev_code, contract,
                                                         component).rstrip(),
@@ -3773,6 +3903,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 _register_coverage_hints(o, own_code, header),
                 _raw_data_hints(o, prev_code, component, cfg),
                 _layout_hints(o, prev_code, component, cfg),
+                _dig_h_hints(o, component),
                 _formula_hints(o, component, cfg, header, prev_code),
                 _offset_hints(o, prev_code, contract, component),
                 _overflow_hints(tested(), header, 3, out) if not whole else "",   # scan the FULL output: _focus_view cuts the UBSan lines that appear after RESULT
@@ -3832,6 +3963,7 @@ def run_agent(component: str, cfg: Config, run_name: str | None = None,
                 say(f"   feedback too long for a whole-file turn -> asking for {component}_{view[0]} only")
         messages.append({"role": "user", "content": feedback})
 
+    _keep_best(run_dir, component, res, best)
     res.seconds = round(time.perf_counter() - t0, 1)
     res.llm_seconds = round(res.llm_seconds, 1)
     (run_dir / "result.json").write_text(json.dumps(res.__dict__, indent=2))

@@ -44,6 +44,7 @@
 #define SX1272_MODE_TX          3
 #define SX1272_MODE_FSRX        4
 #define SX1272_MODE_RX_CONT     5
+#define SX1272_MODE_RX_CONTINUOUS SX1272_MODE_RX_CONT   /* alias of RX_CONT */
 #define SX1272_MODE_RX_SINGLE   6
 #define SX1272_MODE_CAD         7
 
@@ -74,6 +75,7 @@
 #define SX1272_REG_FIFO_ADDR_PTR          0x0D
 #define SX1272_REG_FIFO_TX_BASE_ADDR      0x0E
 #define SX1272_REG_FIFO_RX_BASE_ADDR      0x0F
+#define SX1272_REG_FIFO_RX_CURRENT_ADDR   0x10  /* RegFifoRxCurrentAddr (datasheet name) */
 #define SX1272_REG_IRQ_FLAGS_MASK         0x11
 #define SX1272_REG_IRQ_FLAGS              0x12
 #define SX1272_REG_RX_NB_BYTES            0x13
