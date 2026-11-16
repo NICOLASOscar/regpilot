@@ -776,7 +776,7 @@ une exécution menée à terme, et sa comparaison avec (b) mêle deux changement
 \section{Effet de la boucle agent à matériel constant}\label{sec:harness}
 Les \runsdone~runs de la RTX~5080 (13~novembre) ont été lancés depuis la branche \code{main} au commit \code{dad8207} (10~novembre).
 En parallèle, une boucle d'amélioration automatique (branche \code{autoloop}) relance l'agent sur le M2 8~Go et la GTX~1050~Ti avec le même modèle
-(\code{qwen3:4b-instruct-2507-q4\_K\_M}) et les mêmes bancs de test. Après chaque série d'échecs, elle analyse les traces et commite un correctif
+(\code{qwen3:4b-instruct-}\allowbreak\code{2507-q4\_K\_M}) et les mêmes bancs de test. Après chaque série d'échecs, elle analyse les traces et commite un correctif
 de la boucle agent ou du harnais (indices de compilation, rappel du contrat des fonctions en échec, budget de contexte, etc.)~; le modèle et ses poids ne changent pas.
 
 \begin{itemize}
