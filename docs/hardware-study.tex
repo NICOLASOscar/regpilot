@@ -23,7 +23,7 @@
 \title{RegPilot~: un agent local datasheet $\rightarrow$ driver C testé\\[0.3em]
 \large Étude d'adéquation au matériel (version de travail)}
 \author{Oscar Nicolas}
-\date{Version du 13 novembre 2026}
+\date{Version du 16 novembre 2026}
 
 \input{data/full_runs_macros.tex}
 \begin{document}
@@ -40,7 +40,9 @@ sur la RTX~5080. Les modèles Qwen3~4B, 8B et 14B tiennent à 100\,\% dans les 1
 \SI{80}{tok/s} environ. Sur les \runsdone~runs complets de l'agent sur la RTX~5080 (3~modèles, 2~composants, 3~répétitions), aucun ne produit
 un driver qui passe tous les tests, et deux seulement compilent (section~\ref{sec:full_runs}) : la limite observée est la qualité du code généré, pas le matériel.
 Ces runs utilisent une version figée de la boucle agent. Avec une version plus récente de la boucle (33~commits plus loin), Qwen3~4B sur le M2 8~Go
-produit un driver SX1272 qui passe 14 tests sur 14 (90/90 vérifications), et les drivers BME280 atteignent 5 tests sur 8 (section~\ref{sec:harness}).
+produit à température~0 un driver SX1272 qui passe 14 tests sur 14 (90/90 vérifications), puis un driver BME280 qui passe 8 tests sur 8 (section~\ref{sec:harness}).
+Ces deux succès sont toutefois isolés : dans une troisième campagne sur la RTX~5080 avec cette version de la boucle, à température~0,7 et sur
+11~graines par configuration (66~runs valides), \textbf{aucun run ne réussit} (section~\ref{sec:rtx5080_c3}) ; le 4B n'y est pas battu par le 8B ni par le 14B.
 Les points non mesurés sont signalés comme tels.
 \textbf{Aucun chiffre de ce document n'est estimé ou extrapolé} : tous viennent des traces
 d'exécution versionnées.
@@ -378,6 +380,90 @@ comprend aussi le traitement des prompts, qui grossissent à chaque tour, et les
 ne passe un seul test, malgré des runs plus longs (jusqu'à \SI{931}{s}). Avec 3~répétitions par configuration et deux runs qui compilent, ce tableau ne permet pas de classer les tailles de modèle
 par taux de réussite.
 
+\subsection{Campagne RTX~5080 n\textsuperscript{o}~3 : taux de réussite à $T=0{,}7$ (66~runs, 11~graines)}\label{sec:rtx5080_c3}
+Les succès isolés obtenus à température~0 sur le M2 (section~\ref{sec:harness}) ne mesurent pas une probabilité de réussite. Une troisième campagne sur la
+RTX~5080 16~Go louée (CUDA~13.0, Ollama~0.40.15) répète donc chaque configuration avec des graines différentes. Protocole~: agent au commit \code{851e10f}
+(température et graine configurables par \code{REGPILOT\_TEMPERATURE} et \code{REGPILOT\_SEED}), $T=0{,}7$, \code{top\_p}~0,8, \code{top\_k}~20, graines 1 à 11, trois modèles
+(Qwen3 \code{4b-instruct-2507-q4\_K\_M}, \code{8b}, \code{14b}) $\times$ deux composants (BME280, 8~tests~; SX1272, 14~tests), soit 11~runs par configuration et 66~runs valides.
+La campagne a duré de 21\,h\,18 à 5\,h\,24 UTC (nuit du 15 au 16~novembre 2026), pour une durée cumulée des runs de \SI{7,99}{h}. Dix runs lancés au départ avec Qwen3~14B ont
+échoué immédiatement (erreur 404 : modèle absent du pod) et sont exclus~; les runs du 14B ont été relancés une fois le modèle disponible.
+
+\begin{table}[h]\centering\footnotesize
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+Composant & Modèle & Runs & Réussis & \multicolumn{3}{c}{Tests passés} & Compilent \\
+\cmidrule(lr){5-7}
+ & & & & min & méd. & max & \\
+\midrule
+BME280 (8) & Qwen3 4B  & 11 & 0 & 0 & 6 & 7  & 10/11 \\
+BME280 (8) & Qwen3 8B  & 11 & 0 & 0 & 4 & 6  & 9/11 \\
+BME280 (8) & Qwen3 14B & 11 & 0 & 0 & 0 & 5  & 7/11 \\
+\midrule
+SX1272 (14) & Qwen3 4B  & 11 & 0 & 0 & 5 & 11 & 9/11 \\
+SX1272 (14) & Qwen3 8B  & 11 & 0 & 0 & 0 & 10 & 4/11 \\
+SX1272 (14) & Qwen3 14B & 11 & 0 & 0 & 0 & 7  & 2/11 \\
+\bottomrule
+\end{tabular}
+\caption{Campagne RTX~5080 n\textsuperscript{o}~3, $T=0{,}7$, graines 1 à 11 (66~runs valides, 0~réussite). « Tests passés » = résultat de la \emph{dernière} tentative de chaque run, sur 8 (BME280) ou 14 (SX1272) tests~;
+un run dont la dernière tentative ne compile pas, plante à l'exécution des tests ou n'a fait aucune tentative compte pour 0. « Compilent » = la dernière tentative compile (les tests s'exécutent ou plantent~: 4~runs)~;
+au total 41 runs sur 66 compilent, 24 échouent à la compilation et 1 (14B, SX1272, graine~8) s'arrête avant toute tentative.
+Données par run~: \code{data/rtx5080\_campaign3.csv}.}
+\label{tab:rtx5080_c3}
+\end{table}
+
+\begin{table}[h]\centering\footnotesize
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Composant & Modèle & Durée médiane (s) & min--max (s) & Blocages répétés \\
+\midrule
+BME280 & Qwen3 4B  & 255 & 207--430  & 0/11 \\
+BME280 & Qwen3 8B  & 266 & 180--513  & 1/11 \\
+BME280 & Qwen3 14B & 520 & 364--651  & 2/11 \\
+\midrule
+SX1272 & Qwen3 4B  & 330 & 104--527  & 7/11 \\
+SX1272 & Qwen3 8B  & 698 & 307--1006 & 4/11 \\
+SX1272 & Qwen3 14B & 567 & 318--841  & 10/11 \\
+\bottomrule
+\end{tabular}
+\caption{Durée des runs de la campagne n\textsuperscript{o}~3 et nombre de runs interrompus par la garde anti-blocage (même code renvoyé deux fois malgré l'avertissement, \code{stall}, 24~runs sur 66). Durées arrondies à la seconde.}
+\label{tab:rtx5080_c3_time}
+\end{table}
+
+\paragraph{Résultat.} Aucun des 66~runs ne passe tous les tests~: 0~réussite sur 11~runs dans chacune des six configurations. Le meilleur résultat final est 11 tests sur 14
+(Qwen3~4B, SX1272, graine~1, 84 vérifications sur 90). Le nombre de tests passés varie fortement d'une graine à l'autre pour une même configuration
+(Qwen3~4B, SX1272~: de 0 à 11 selon la graine~; Qwen3~8B, SX1272~: 0 pour 8~graines sur 11, puis 8, 9 et 10). Tests passés par graine (1 à 11)~:
+4B BME280 [0,1,1,7,6,6,5,6,6,6,6]~; 4B SX1272 [11,4,7,6,7,5,5,0,5,0,4]~; 8B BME280 [4,5,4,6,4,5,0,6,0,5,0]~;
+8B SX1272 [0,0,0,10,0,0,0,0,8,0,9]~; 14B BME280 [0,0,0,0,5,5,4,0,5,0,5]~; 14B SX1272 [0,0,0,0,0,0,7,0,0,0,6].
+
+\paragraph{Comparaison entre tailles.} Sur ces runs, le 4B ne fait pas moins bien que le 8B ni que le 14B~: sa médiane de tests passés est la plus élevée sur les deux composants
+(6 et 5, contre 4 et 0 pour le 8B, 0 et 0 pour le 14B) et il compile plus souvent (19 runs sur 22, contre 13 et 9). Les durées médianes sont les plus courtes avec le 4B sur le BME280 (255~s contre 266~s et 520~s)
+mais pas sur le SX1272, où le 14B (567~s) est plus rapide que le 8B (698~s) parce que ses runs s'arrêtent plus souvent sur un blocage. Avec 11~runs par configuration et aucune réussite, ces données ne permettent pas
+d'estimer un taux de réussite précis, ni de classer les tailles sur autre chose que les tests passés par la dernière tentative.
+
+\paragraph{Modes d'échec.} Relevés dans les traces des runs (comptes par run, une même trace peut cumuler plusieurs modes)~:
+\begin{itemize}
+  \item \emph{blocages répétés} (24~runs sur 66)~: le modèle renvoie le même code deux fois malgré l'avertissement et la boucle abandonne le run. Cela concerne 10 des 11 runs du 14B sur le SX1272 et 7 des 11 du 4B sur le SX1272~;
+  \item \emph{identifiants non déclarés ou inventés} (noms de registres ou de champs inexistants)~: au moins une erreur de compilation « undeclared » dans 30~runs sur 66, dont les 11 runs du 8B sur le SX1272~; 10~runs (5 du 8B et 5 du 14B, tous SX1272) utilisent en plus un membre \code{gain} absent de la structure~;
+  \item \emph{dernière tentative moins bonne que la meilleure} (\code{final\_worse\_than\_best})~: 9~runs sur 66, dont 4 du 14B sur le BME280~;
+  \item \emph{erreurs UBSan} (accès hors limites, dépassement d'entier signé, pointeur nul ou accès non aligné, dans au moins une tentative)~: 27 runs, dont 26 des 33 runs BME280 (4B~: 8, 8B~: 7, 14B~: 11)~;
+  \item tests BME280 les plus souvent ratés par la meilleure tentative d'un run~:
+  \begin{itemize}
+    \item \code{test\_calibration\_words}~: 21~runs~;
+    \item \code{test\_set\_config\_registers\_and\_order}~: 21~runs~;
+    \item \code{test\_init\_bus\_error\_and\_params}~: 12~runs (8 pour le 8B, 4 pour le 14B).
+  \end{itemize}
+\end{itemize}
+
+\paragraph{Suite donnée à ces échecs.} Ces constats ont conduit à des correctifs de la boucle regroupés sous le nom « Lot~A »~: garde anti-blocage, traitement des noms de registres inventés, extrait
+de la procédure de calibration du BME280 dans le retour au modèle, écriture de \code{ctrl\_hum} avant \code{ctrl\_meas} et conservation de la meilleure tentative. Ces correctifs sont en cours de développement et
+\textbf{n'ont pas encore été mesurés}~: aucune campagne n'a été rejouée avec eux, et ce document n'en donne aucun résultat.
+
+Interprétation~: à $T=0$ sur le M2 (Qwen3~4B), chacun des deux composants a réussi une fois (SX1272 14/14, BME280 8/8 au commit \code{1c65b7b}), alors qu'à $T=0{,}7$ et sur 11~graines, la même boucle
+ne produit aucun run réussi sur la RTX~5080. Un succès isolé à $T=0$ ne dit donc rien de la robustesse de la boucle. Le comptage ci-dessus ne distingue pas l'effet de la température de celui du matériel~:
+la température~0 n'a pas été rejouée sur la RTX~5080 avec ce commit.
+
 \subsection{Exécutions de la boucle automatique sur le M2, la GTX~1050~Ti et la RTX~3060}
 Les sous-sections suivantes détaillent, nuit par nuit, les exécutions lancées par la boucle d'amélioration automatique (branche \code{autoloop}, section~\ref{sec:harness}).
 
@@ -709,8 +795,8 @@ de la boucle agent ou du harnais (indices de compilation, rappel du contrat des 
 \end{itemize}
 
 Ces résultats ne sont pas des taux de réussite~: la boucle change entre deux runs, et un seul run a réussi par composant. Ils montrent cependant que, à modèle
-et matériel identiques, le passage de 0 à 14/14 tests (SX1272) et de 0 à 8/8 tests (BME280) vient de la boucle agent. Rejouer la campagne de la RTX~5080 avec la dernière version de la boucle
-permettrait de séparer l'effet du matériel (taille de modèle, vitesse) de celui de la boucle~; cette campagne n'a pas été faite.
+et matériel identiques, le passage de 0 à 14/14 tests (SX1272) et de 0 à 8/8 tests (BME280) vient de la boucle agent. La campagne n\textsuperscript{o}~3 sur la RTX~5080 (section~\ref{sec:rtx5080_c3}) rejoue ensuite la boucle du commit \code{851e10f} à $T=0{,}7$ sur 11~graines~: 0~réussite sur 66~runs. Un succès à $T=0$ ne se retrouve donc pas
+dès que la température et la graine varient.
 
 \section{Mesures préliminaires sur RTX~3060 12~Go}\label{sec:rtx3060}
 Une troisième machine, celle d'un ami, est accessible via Tailscale~: un PC Windows avec une RTX~3060 de 12~Go de VRAM
@@ -808,6 +894,8 @@ pas mieux en tests que le 4B~: il fait mieux en vérifications (34/55 contre 26/
 Sur la RTX~5080 réelle, le goulot d'étranglement n'est plus la vitesse de génération~: le 14B génère à environ \SI{80}{tok/s} (section~\ref{sec:speed3}),
 soit 3,0 à 3,9~fois le débit du 4B sur le M2. Pourtant, sur les \runsdone~runs, la boucle agent ne produit aucun driver qui passe tous les tests
 (section~\ref{sec:full_runs})~: jusqu'au 14B, la limite observée est la qualité du code généré (échecs de compilation, erreurs mémoire), pas la mémoire ni la vitesse.
+Une troisième campagne, avec la boucle plus récente (commit \code{851e10f}) à $T=0{,}7$ sur 11~graines, ne fait pas mieux~: 0~réussite sur 66~runs, avec le 4B en tête des tests passés
+(section~\ref{sec:rtx5080_c3}).
 Les valeurs de mémoire au pic et de consommation électrique n'ont pas été mesurées sur les runs complets.
 
 \section{Limites}\label{sec:limites}
@@ -823,8 +911,12 @@ Les valeurs de mémoire au pic et de consommation électrique n'ont pas été me
         poste d'ingénieur, et nous n'avons pas mesuré la consommation électrique. Les débits d'Ollama (tableaux~\ref{tab:speed3} et~\ref{tab:prompt3}) sont mesurés
         sur la carte~; en revanche l'API est appelée à travers le proxy HTTPS de RunPod, donc la latence réseau s'ajoute au temps de premier token
         vu par l'agent et n'est pas comprise dans les durées mesurées par Ollama. Nous ne l'avons pas mesurée séparément.
-  \item Les runs agent sur la RTX~5080 se limitent à \runsdone~runs~: 3~répétitions par configuration ne suffisent pas pour une estimation
-        précise d'un taux de réussite. Le M2 et la 1050~Ti n'ont été mesurés qu'avec le 4B.
+  \item Les runs agent sur la RTX~5080 se limitent à \runsdone~runs avec la boucle ancienne (3~répétitions par configuration) et à 66~runs avec la boucle du commit \code{851e10f}
+        (11~graines par configuration, $T=0{,}7$ uniquement)~: aucune configuration ne réussit, donc le taux de réussite n'est pas estimé, seulement observé nul sur ces échantillons.
+        Le M2 et la 1050~Ti n'ont été mesurés qu'avec le 4B.
+  \item La campagne n\textsuperscript{o}~3 n'a pas de bras à $T=0$ sur la RTX~5080~: l'écart avec les succès obtenus à $T=0$ sur le M2 ne peut pas être attribué à la température seule.
+        Dix runs du 14B lancés avant que le modèle soit présent sur le pod ont échoué en 404 et sont exclus de ce décompte.
+        Les « tests passés » sont ceux de la dernière tentative~; la meilleure tentative d'un run peut être meilleure (9~runs sur 66).
   \item Les trois modèles de la RTX~5080 ont été chargés l'un après l'autre (un seul modèle en VRAM à la fois)~; le comportement avec plusieurs modèles résidents n'a pas été testé.
 \end{itemize}
 
@@ -832,8 +924,9 @@ Les valeurs de mémoire au pic et de consommation électrique n'ont pas été me
 \begin{enumerate}
   \item Corriger la dégénérescence : pénalité de répétition, génération du driver fonction par fonction, et arrêt
         anticipé quand des n-grammes se répètent.
-  \item Répéter le run BME280 réussi (8/8, commit \code{1c65b7b}) et vérifier que le SX1272 passe toujours 14/14 avec la même version de la boucle, pour estimer un taux de réussite~; atteindre 11/11 en mode pas à pas (meilleur~: 5/11).
-  \item Rejouer les runs 4B/8B/14B de la RTX~5080 avec la dernière version de la boucle agent, et répéter le run SX1272 réussi pour estimer un taux de réussite.
+  \item Répéter le run BME280 réussi (8/8, commit \code{1c65b7b}) et vérifier que le SX1272 passe toujours 14/14 avec la même version de la boucle, pour estimer un taux de réussite (la campagne n\textsuperscript{o}~3 à $T=0{,}7$ n'observe aucune réussite sur 66~runs)~; atteindre 11/11 en mode pas à pas (meilleur~: 5/11).
+  \item Mesurer l'effet des correctifs du « Lot~A » (garde anti-blocage, noms de registres inventés, extrait de calibration BME280, ordre d'écriture \code{ctrl\_hum} avant \code{ctrl\_meas},
+        conservation de la meilleure tentative) en rejouant le protocole de la campagne n\textsuperscript{o}~3 (mêmes 11~graines, $T=0{,}7$, 3~modèles $\times$ 2~composants) pour comparer le nombre de tests passés et les modes d'échec~; ajouter un bras à $T=0$.
   \item Répéter chaque configuration pas à pas (au moins 3~lancements) et comparer des variantes de modèle équivalentes (Instruct-2507 aux trois tailles)
         pour séparer l'effet de la taille de celui de la variante~; mesurer la puissance et la VRAM sur la 3060.
   \item Écrire \code{bench/tasks.yaml} et \code{bench/run\_bench.py}, puis lancer la campagne sur les 3~plateformes (la campagne de runs complets sur la RTX~5080 est faite, voir section~\ref{sec:full_runs}).
@@ -847,7 +940,7 @@ Sur une GTX~1050~Ti, Qwen3~4B ne tient qu'en partie en VRAM (\SI{58}{\percent} s
 entièrement en mémoire GPU et génère de \SIrange{20}{27}{tok/s}. Sur une RTX~5080 réelle de 16~Go (louée sur RunPod), le même modèle génère de \SIrange{171}{197}{tok/s},
 et les modèles 8B et 14B tiennent aussi entièrement en VRAM, le 14B à \SI{80}{tok/s} environ. Ces débits sont cohérents avec une génération limitée par la
 bande passante mémoire. En revanche, sur les \runsdone~runs complets sur la RTX~5080, aucun ne produit un driver qui passe tous les tests~: le meilleur résultat est de
-3~tests sur 8 pour le BME280 avec Qwen3~8B, les runs du 4B échouent tous à la compilation, et aucun run du 14B ne passe un seul test. Le matériel n'est donc plus le facteur
+3~tests sur 8 pour le BME280 avec Qwen3~8B, les runs du 4B échouent tous à la compilation, et aucun run du 14B ne passe un seul test. Une troisième campagne (66~runs, $T=0{,}7$, 11~graines, boucle du commit \code{851e10f}) ne produit aucune réussite non plus, et le 4B n'y est pas battu par le 8B ni le 14B (section~\ref{sec:rtx5080_c3}). Le matériel n'est donc plus le facteur
 limitant~; le levier est la boucle agent elle-même~: avec une version plus récente de cette boucle, Qwen3~4B
 sur le M2 8~Go a produit un driver SX1272 qui passe 14 tests sur 14, puis un driver BME280 qui passe 8 tests sur 8 (un run réussi par composant, section~\ref{sec:harness}).
 Le mode pas à pas, où le harnais fournit le squelette et où le modèle écrit une fonction à la fois, rend la réussite partielle mesurable
