@@ -457,12 +457,67 @@ d'estimer un taux de réussite précis, ni de classer les tailles sur autre chos
 \end{itemize}
 
 \paragraph{Suite donnée à ces échecs.} Ces constats ont conduit à des correctifs de la boucle regroupés sous le nom « Lot~A »~: garde anti-blocage, traitement des noms de registres inventés, extrait
-de la procédure de calibration du BME280 dans le retour au modèle, écriture de \code{ctrl\_hum} avant \code{ctrl\_meas} et conservation de la meilleure tentative. Ces correctifs sont en cours de développement et
-\textbf{n'ont pas encore été mesurés}~: aucune campagne n'a été rejouée avec eux, et ce document n'en donne aucun résultat.
+de la procédure de calibration du BME280 dans le retour au modèle, écriture de \code{ctrl\_hum} avant \code{ctrl\_meas} et conservation de la meilleure tentative. Leur effet est
+mesuré par les campagnes n\textsuperscript{o}~4 et~5 (section~\ref{sec:rtx5080_c45}).
 
 Interprétation~: à $T=0$ sur le M2 (Qwen3~4B), chacun des deux composants a réussi une fois (SX1272 14/14, BME280 8/8 au commit \code{1c65b7b}), alors qu'à $T=0{,}7$ et sur 11~graines, la même boucle
 ne produit aucun run réussi sur la RTX~5080. Un succès isolé à $T=0$ ne dit donc rien de la robustesse de la boucle. Le comptage ci-dessus ne distingue pas l'effet de la température de celui du matériel~:
 la température~0 n'a pas été rejouée sur la RTX~5080 avec ce commit.
+
+\subsection{Campagnes RTX~5080 n\textsuperscript{o}~4 et~5 : effet des correctifs (Lots~A et~B)}\label{sec:rtx5080_c45}
+Les deux campagnes rejouent le protocole de la campagne n\textsuperscript{o}~3 sur une RTX~5080 16~Go louée (CUDA~13.0, Ollama~0.40.15)~: $T=0{,}7$, \code{top\_p}~0,8, \code{top\_k}~20, graines 1 à 11.
+\begin{itemize}
+  \item \emph{Campagne n\textsuperscript{o}~4} (Lot~A, commit \code{b64a9c7})~: 3~modèles $\times$ 2~composants, 66~runs, du 16~novembre 2026 10\,h\,48 à 16\,h\,27~UTC (durée cumulée des runs \SI{5,16}{h}).
+  \item \emph{Campagne n\textsuperscript{o}~5} (Lots~A+B, commit \code{65cc595})~: Qwen3~4B et~8B seulement, 44~runs, le même jour de 18\,h\,47 à 21\,h\,46~UTC (\SI{2,95}{h}).
+\end{itemize}
+Le Lot~B retire avant compilation les accès à des membres de structure inventés, corrige les décalages sur 32~bits, signale les index hors bornes de la carte des registres et borne les boucles d'attente.
+Depuis le Lot~A, la garde anti-blocage tolère 3~renvois du même code à $T>0$ (au lieu de~2), avec une nouvelle graine à chaque renvoi~; le run conserve sa meilleure tentative. Les tests passés ci-dessous sont ceux du résultat livré.
+
+\begin{table}[h]\centering\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrrrrrrr@{}}
+\toprule
+Composant & Modèle & Camp. & Réussis & \multicolumn{3}{c}{Tests passés} & Compilent & Blocages \\
+\cmidrule(lr){5-7}
+ & & & & min & méd. & max & & \\
+\midrule
+BME280 (8) & Qwen3 4B  & 3 & 0 & 0 & 6 & 7 & 10/11 & 0/11 \\
+           &           & 4 & 0 & 0 & 5 & 7 & 10/11 & 1/11 \\
+           &           & 5 & \textbf{1} & 1 & 6 & \textbf{8} & 11/11 & 1/11 \\
+BME280 (8) & Qwen3 8B  & 3 & 0 & 0 & 4 & 6 & 9/11 & 1/11 \\
+           &           & 4 & 0 & 0 & 5 & 6 & 8/11 & 1/11 \\
+           &           & 5 & 0 & 0 & 5 & 6 & 10/11 & 3/11 \\
+BME280 (8) & Qwen3 14B & 3 & 0 & 0 & 0 & 5 & 7/11 & 2/11 \\
+           &           & 4 & 0 & 0 & 0 & 7 & 7/11 & 3/11 \\
+\midrule
+SX1272 (14) & Qwen3 4B  & 3 & 0 & 0 & 5 & 11 & 9/11 & 7/11 \\
+            &           & 4 & 0 & 0 & 5 & 7 & 8/11 & 6/11 \\
+            &           & 5 & 0 & 0 & 5 & 7 & 8/11 & 6/11 \\
+SX1272 (14) & Qwen3 8B  & 3 & 0 & 0 & 0 & 10 & 4/11 & 4/11 \\
+            &           & 4 & 0 & 0 & 0 & 9 & 4/11 & 8/11 \\
+            &           & 5 & 0 & 0 & 0 & 9 & 6/11 & 5/11 \\
+SX1272 (14) & Qwen3 14B & 3 & 0 & 0 & 0 & 7 & 2/11 & 10/11 \\
+            &           & 4 & 0 & 0 & 0 & 9 & 5/11 & 8/11 \\
+\bottomrule
+\end{tabular}
+\caption{Campagnes RTX~5080 n\textsuperscript{o}~3 (commit \code{851e10f}), 4 (Lot~A, \code{b64a9c7}) et 5 (Lots~A+B, \code{65cc595}), 11~runs par ligne, $T=0{,}7$, graines 1 à 11. « Compilent »~: le résultat livré compile
+(les tests s'exécutent, plantent ou bloquent). « Blocages »~: runs arrêtés par la garde anti-blocage (2~renvois en campagne~3, 3 ensuite). Le 14B n'a pas été rejoué en campagne~5.
+Données par run~: \code{data/rtx5080\_campaign4.csv}, \code{data/rtx5080\_campaign5.csv} (générées par \code{bench/campaign\_csv.py}).}
+\label{tab:rtx5080_c45}
+\end{table}
+
+\paragraph{Résultat.} La campagne n\textsuperscript{o}~4 ne produit aucune réussite sur 66~runs. La campagne n\textsuperscript{o}~5 en produit une sur 44~: Qwen3~4B, BME280, graine~9, 8~tests sur 8 (43~vérifications sur 43),
+en 7~tentatives et \SI{149}{s}. C'est le premier driver complet obtenu sur la RTX~5080, toutes campagnes confondues. Une réussite sur 11~runs ne permet pas d'estimer un taux de réussite.
+\begin{itemize}
+  \item \emph{Compilation.} Sur les 44~runs 4B et 8B, les échecs de compilation du résultat livré passent de 12 (campagne~3) à 14 (campagne~4) puis à 9 (campagne~5).
+  \item \emph{Durée.} Les durées médianes baissent de la campagne~3 à la campagne~4 dans les six configurations (par exemple 4B, BME280~: \SI{255}{s} puis \SI{144}{s}~; 8B, SX1272~: \SI{698}{s} puis \SI{452}{s})
+        et restent du même ordre en campagne~5 (\SI{145}{s} et \SI{432}{s}). Cette baisse vient de la boucle, pas du matériel, qui est le même.
+  \item \emph{Tests passés.} Les médianes bougent peu (au plus d'une unité)~; seul le maximum du 4B sur le BME280 progresse (7 puis~8). Sur le SX1272, aucun run des trois campagnes ne dépasse 11~tests sur 14, et le meilleur
+        résultat de la campagne~3 (11/14) n'est pas retrouvé.
+  \item \emph{4B, SX1272 insensible au Lot~B.} Les 11~runs donnent exactement les mêmes tests passés par graine en campagnes~4 et~5 ([5,6,6,0,7,0,5,0,6,0,0]). À graine fixée, aucun correctif du Lot~B ne s'est déclenché
+        assez tôt pour modifier la trajectoire de ces runs.
+\end{itemize}
+Les deux campagnes n'ont pas de bras à $T=0$~; elles ne séparent donc toujours pas l'effet de la température de celui du matériel.
 
 \subsection{Exécutions de la boucle automatique sur le M2, la GTX~1050~Ti et la RTX~3060}
 Les sous-sections suivantes détaillent, nuit par nuit, les exécutions lancées par la boucle d'amélioration automatique (branche \code{autoloop}, section~\ref{sec:harness}).
@@ -925,8 +980,7 @@ Les valeurs de mémoire au pic et de consommation électrique n'ont pas été me
   \item Corriger la dégénérescence : pénalité de répétition, génération du driver fonction par fonction, et arrêt
         anticipé quand des n-grammes se répètent.
   \item Répéter le run BME280 réussi (8/8, commit \code{1c65b7b}) et vérifier que le SX1272 passe toujours 14/14 avec la même version de la boucle, pour estimer un taux de réussite (la campagne n\textsuperscript{o}~3 à $T=0{,}7$ n'observe aucune réussite sur 66~runs)~; atteindre 11/11 en mode pas à pas (meilleur~: 5/11).
-  \item Mesurer l'effet des correctifs du « Lot~A » (garde anti-blocage, noms de registres inventés, extrait de calibration BME280, ordre d'écriture \code{ctrl\_hum} avant \code{ctrl\_meas},
-        conservation de la meilleure tentative) en rejouant le protocole de la campagne n\textsuperscript{o}~3 (mêmes 11~graines, $T=0{,}7$, 3~modèles $\times$ 2~composants) pour comparer le nombre de tests passés et les modes d'échec~; ajouter un bras à $T=0$.
+  \item Débloquer le SX1272 (aucun run au-delà de 11~tests sur 14 en trois campagnes, résultats du 4B identiques avec et sans Lot~B, section~\ref{sec:rtx5080_c45})~; rejouer le 14B avec le Lot~B et ajouter un bras à $T=0$.
   \item Répéter chaque configuration pas à pas (au moins 3~lancements) et comparer des variantes de modèle équivalentes (Instruct-2507 aux trois tailles)
         pour séparer l'effet de la taille de celui de la variante~; mesurer la puissance et la VRAM sur la 3060.
   \item Écrire \code{bench/tasks.yaml} et \code{bench/run\_bench.py}, puis lancer la campagne sur les 3~plateformes (la campagne de runs complets sur la RTX~5080 est faite, voir section~\ref{sec:full_runs}).
@@ -940,7 +994,7 @@ Sur une GTX~1050~Ti, Qwen3~4B ne tient qu'en partie en VRAM (\SI{58}{\percent} s
 entièrement en mémoire GPU et génère de \SIrange{20}{27}{tok/s}. Sur une RTX~5080 réelle de 16~Go (louée sur RunPod), le même modèle génère de \SIrange{171}{197}{tok/s},
 et les modèles 8B et 14B tiennent aussi entièrement en VRAM, le 14B à \SI{80}{tok/s} environ. Ces débits sont cohérents avec une génération limitée par la
 bande passante mémoire. En revanche, sur les \runsdone~runs complets sur la RTX~5080, aucun ne produit un driver qui passe tous les tests~: le meilleur résultat est de
-3~tests sur 8 pour le BME280 avec Qwen3~8B, les runs du 4B échouent tous à la compilation, et aucun run du 14B ne passe un seul test. Une troisième campagne (66~runs, $T=0{,}7$, 11~graines, boucle du commit \code{851e10f}) ne produit aucune réussite non plus, et le 4B n'y est pas battu par le 8B ni le 14B (section~\ref{sec:rtx5080_c3}). Le matériel n'est donc plus le facteur
+3~tests sur 8 pour le BME280 avec Qwen3~8B, les runs du 4B échouent tous à la compilation, et aucun run du 14B ne passe un seul test. Une troisième campagne (66~runs, $T=0{,}7$, 11~graines, boucle du commit \code{851e10f}) ne produit aucune réussite non plus, et le 4B n'y est pas battu par le 8B ni le 14B (section~\ref{sec:rtx5080_c3}). Avec les correctifs des Lots~A et~B, la campagne n\textsuperscript{o}~5 obtient le premier driver complet sur la RTX~5080 (Qwen3~4B, BME280, 8/8~; 1~réussite sur 44~runs, section~\ref{sec:rtx5080_c45}). Le matériel n'est donc plus le facteur
 limitant~; le levier est la boucle agent elle-même~: avec une version plus récente de cette boucle, Qwen3~4B
 sur le M2 8~Go a produit un driver SX1272 qui passe 14 tests sur 14, puis un driver BME280 qui passe 8 tests sur 8 (un run réussi par composant, section~\ref{sec:harness}).
 Le mode pas à pas, où le harnais fournit le squelette et où le modèle écrit une fonction à la fois, rend la réussite partielle mesurable
