@@ -40,7 +40,7 @@ sur la RTX~5080. Les modèles Qwen3~4B, 8B et 14B tiennent à 100\,\% dans les 1
 \SI{80}{tok/s} environ. Sur les \runsdone~runs complets de l'agent sur la RTX~5080 (3~modèles, 2~composants, 3~répétitions), aucun ne produit
 un driver qui passe tous les tests, et deux seulement compilent (section~\ref{sec:full_runs}) : la limite observée est la qualité du code généré, pas le matériel.
 Ces runs utilisent une version figée de la boucle agent. Avec une version plus récente de la boucle (33~commits plus loin), Qwen3~4B sur le M2 8~Go
-produit à température~0 un driver SX1272 qui passe 14 tests sur 14 (90/90 vérifications), puis un driver BME280 qui passe 8 tests sur 8 (section~\ref{sec:harness}).
+produit à température~0 un driver SX1272 qui passe 14 tests sur 14 (90/90 vérifications, sur un banc qui vérifiait par erreur des registres du SX1276~; erratum section~\ref{sec:bench_erratum}), puis un driver BME280 qui passe 8 tests sur 8 (section~\ref{sec:harness}).
 Ces deux succès sont toutefois isolés : dans une troisième campagne sur la RTX~5080 avec cette version de la boucle, à température~0,7 et sur
 11~graines par configuration (66~runs valides), \textbf{aucun run ne réussit} (section~\ref{sec:rtx5080_c3}) ; le 4B n'y est pas battu par le 8B ni par le 14B.
 Les points non mesurés sont signalés comme tels.
