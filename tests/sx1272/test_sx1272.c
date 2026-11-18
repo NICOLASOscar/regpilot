@@ -1,7 +1,6 @@
 /* Hand-written acceptance tests for an SX1272 driver (never written by the agent).
- * Expected values come from the SX1272 datasheet rev. 4 register descriptions and
- * LoRa modem calculator (Frf = freq * 2^19 / 32 MHz). All page references below
- * are to the Semtech SX1272 datasheet rev. 4 (March 2013). */
+ * Expected values come from the Semtech SX1272/73 datasheet rev. 4 (March 2013), LoRa mode register
+ * description (table 41, p. 107-113). "(p. N)" = datasheet page. Frf = freq * 2^19 / 32 MHz (p. 108). */
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
@@ -13,15 +12,12 @@ static int failures, checks;
 #define CHECK(cond, ...) do { checks++; if (!(cond)) { failures++; \
     printf("  FAIL %s:%d: ", __func__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
-/* ---------- reference frequency calculation (datasheet p. 93, RegFrf) ---------- */
-/* Frf = FRF * 2^19 / 32,000,000 = FRF * 524288 / 32000000 = FRF * 4096 / 250000 */
+#define REG(a) (mock_sx1272.regs[a])
+
+/* ---------- reference frequency calculation (p. 108) ---------- */
 static uint32_t ref_frf(uint32_t freq_hz) {
     return (uint32_t)(((uint64_t)freq_hz * 524288ULL) / 32000000ULL);
 }
-
-static uint8_t ref_frf_msb(uint32_t freq_hz) { return (uint8_t)(ref_frf(freq_hz) >> 16); }
-static uint8_t ref_frf_mid(uint32_t freq_hz) { return (uint8_t)(ref_frf(freq_hz) >> 8); }
-static uint8_t ref_frf_lsb(uint32_t freq_hz) { return (uint8_t)(ref_frf(freq_hz) & 0xFF); }
 
 /* ---------- tests ---------- */
 
@@ -29,31 +25,49 @@ static void test_init_ok_and_chip_id(void) {
     sx1272_dev_t dev;
     mock_sx1272_reset();
     CHECK(sx1272_init(&dev) == SX1272_OK, "init on a genuine SX1272 must return SX1272_OK");
-    CHECK(dev.op_mode == SX1272_MODE_SLEEP, "after init mode must be SLEEP (got %d)", dev.op_mode);
-    CHECK((mock_sx1272.regs[REG_OP_MODE] & 0x80) != 0, "LongRangeMode bit must be set in sleep (LoRa mode)");
+    CHECK(dev.op_mode == SX1272_MODE_SLEEP, "after init mode must be SLEEP, got %d, want %d",
+          dev.op_mode, SX1272_MODE_SLEEP);
+    CHECK((REG(0x01) & 0x87) == 0x80,
+          "register 0x01 (RegOpMode) = 0x%02X, want LongRangeMode=1 and Sleep (0x80) (p. 107)", REG(0x01));
 
     mock_sx1272_reset();
     mock_sx1272_set_version(0x12); /* SX1276 */
-    CHECK(sx1272_init(&dev) == SX1272_E_CHIP_ID, "chip id 0x12 must be rejected with SX1272_E_CHIP_ID");
+    CHECK(sx1272_init(&dev) == SX1272_E_CHIP_ID,
+          "register 0x42 (RegVersion) = 0x12 must be rejected with SX1272_E_CHIP_ID, want 0x22 (p. 92)");
 }
 
 static void test_init_bus_error_and_params(void) {
+    sx1272_dev_t dev;
+    int rc;
     mock_sx1272_reset();
-    /* SPI bus errors are signaled by hal_spi_* returning -1. The mock doesn't
-     * simulate SPI NACK, but we test NULL pointer handling. */
     CHECK(sx1272_init(NULL) == SX1272_E_PARAM, "NULL dev must give SX1272_E_PARAM");
+
+    mock_sx1272_set_bus_error(1);
+    rc = sx1272_init(&dev);
+    CHECK(rc == SX1272_E_BUS, "init on a failing SPI bus returned %d, want %d (SX1272_E_BUS)", rc, SX1272_E_BUS);
+    mock_sx1272_set_bus_error(0);
+
+    mock_sx1272_reset();
+    CHECK(sx1272_init(&dev) == SX1272_OK, "init failed");
+    mock_sx1272_set_bus_error(1);
+    rc = sx1272_set_frequency(&dev, 868000000UL);
+    CHECK(rc == SX1272_E_BUS, "set_frequency on a failing bus returned %d, want %d", rc, SX1272_E_BUS);
+    mock_sx1272_set_bus_error(0);
 }
 
 static void test_soft_reset(void) {
     sx1272_dev_t dev;
     mock_sx1272_reset();
     CHECK(sx1272_init(&dev) == SX1272_OK, "init failed");
+    CHECK(sx1272_set_mode(&dev, SX1272_MODE_STANDBY) == SX1272_OK, "set_mode STANDBY failed");
     mock_log_clear();
     CHECK(sx1272_soft_reset(&dev) == SX1272_OK, "soft_reset failed");
-    /* Soft reset writes 0x80 to RegOpMode (bit 7 = 1 triggers POR) */
-    CHECK(mock_write_count(REG_OP_MODE) >= 1, "soft reset must write RegOpMode");
-    /* Should wait at least 5 ms after POR (datasheet p. 56) */
-    CHECK(mock_delay_total_ms >= 5, "after soft reset driver must wait >= 5 ms, got %u", mock_delay_total_ms);
+    CHECK(mock_write_count(0x01) >= 1, "soft reset must write register 0x01 (RegOpMode)");
+    CHECK((REG(0x01) & 0x07) == SX1272_MODE_SLEEP,
+          "register 0x01 mode bits = %d after soft reset, want %d (Sleep)", REG(0x01) & 0x07, SX1272_MODE_SLEEP);
+    CHECK(dev.op_mode == SX1272_MODE_SLEEP, "dev->op_mode = %d, want SLEEP", dev.op_mode);
+    CHECK(mock_delay_total_ms >= 5, "after soft reset driver must wait >= 5 ms (p. 115), got %u, want 5",
+          (unsigned)mock_delay_total_ms);
 }
 
 static void test_set_frequency_registers(void) {
@@ -62,29 +76,37 @@ static void test_set_frequency_registers(void) {
     CHECK(sx1272_init(&dev) == SX1272_OK, "init failed");
     mock_log_clear();
 
-    /* 868.1 MHz (EU ISM band) */
-    uint32_t freq = 868100000;
-    CHECK(sx1272_set_frequency(&dev, freq) == SX1272_OK, "set_frequency failed");
-    CHECK(dev.frequency == freq, "frequency not stored");
+    /* 868.1 MHz (EU868) */
+    uint32_t freq = 868100000UL, frf = ref_frf(freq);
+    CHECK(sx1272_set_frequency(&dev, freq) == SX1272_OK, "set_frequency 868.1 MHz failed");
+    CHECK(dev.frequency == freq, "dev->frequency = %u, want %u", (unsigned)dev.frequency, (unsigned)freq);
+    CHECK(REG(0x06) == (uint8_t)(frf >> 16),
+          "register 0x06 (RegFrMsb) = 0x%02X, want 0x%02X (Frf = %u for %u Hz, p. 108)",
+          REG(0x06), (unsigned)(uint8_t)(frf >> 16), (unsigned)frf, (unsigned)freq);
+    CHECK(REG(0x07) == (uint8_t)(frf >> 8), "register 0x07 (RegFrMid) = 0x%02X, want 0x%02X",
+          REG(0x07), (unsigned)(uint8_t)(frf >> 8));
+    CHECK(REG(0x08) == (uint8_t)frf, "register 0x08 (RegFrLsb) = 0x%02X, want 0x%02X",
+          REG(0x08), (unsigned)(uint8_t)frf);
 
-    uint32_t frf = ref_frf(freq);
-    CHECK(mock_sx1272.regs[REG_FR_MSB] == ref_frf_msb(freq),
-          "RegFrMsb = 0x%02X, want 0x%02X (Frf = %u for %u Hz, p. 93)",
-          mock_sx1272.regs[REG_FR_MSB], ref_frf_msb(freq), frf, freq);
-    CHECK(mock_sx1272.regs[REG_FR_MID] == ref_frf_mid(freq),
-          "RegFrMid = 0x%02X, want 0x%02X", mock_sx1272.regs[REG_FR_MID], ref_frf_mid(freq));
-    CHECK(mock_sx1272.regs[REG_FR_LSB] == ref_frf_lsb(freq),
-          "RegFrLsb = 0x%02X, want 0x%02X", mock_sx1272.regs[REG_FR_LSB], ref_frf_lsb(freq));
+    /* 915 MHz: Frf = 0xE4C000 (reset value, p. 108) */
+    CHECK(sx1272_set_frequency(&dev, 915000000UL) == SX1272_OK, "set_frequency 915 MHz failed");
+    CHECK(REG(0x06) == 0xE4 && REG(0x07) == 0xC0 && REG(0x08) == 0x00,
+          "registers 0x06..0x08 = %02X %02X %02X, want E4 C0 00 for 915 MHz",
+          REG(0x06), REG(0x07), REG(0x08));
 
-    /* 433.0 MHz */
-    freq = 433000000;
-    CHECK(sx1272_set_frequency(&dev, freq) == SX1272_OK, "set_frequency failed");
-    CHECK(mock_sx1272.regs[REG_FR_MSB] == ref_frf_msb(freq),
-          "RegFrMsb = 0x%02X, want 0x%02X for 433 MHz", mock_sx1272.regs[REG_FR_MSB], ref_frf_msb(freq));
+    /* The SX1272 has no LowFrequencyModeOn bit: RegOpMode bit 3 is unused and must stay 0 (p. 107). */
+    CHECK((REG(0x01) & 0x38) == 0, "register 0x01 bits 5:3 = 0x%02X, want 0 (unused on SX1272)", REG(0x01) & 0x38);
 
-    /* Low frequency mode bit should be set for < 525 MHz (p. 92, RegOpMode bit 3) */
-    CHECK((mock_sx1272.regs[REG_OP_MODE] & 0x08) != 0,
-          "LowFrequencyModeOn bit must be set for 433 MHz (RegOpMode[3]=1)");
+    /* Out-of-band frequencies (valid 860-1020 MHz, p. 1) are rejected without touching the bus */
+    mock_log_clear();
+    CHECK(sx1272_set_frequency(&dev, 433000000UL) == SX1272_E_PARAM, "433 MHz (SX1276 band) must give SX1272_E_PARAM");
+    CHECK(sx1272_set_frequency(&dev, 859999999UL) == SX1272_E_PARAM, "859.999999 MHz must give SX1272_E_PARAM");
+    CHECK(sx1272_set_frequency(&dev, 1020000001UL) == SX1272_E_PARAM, "1020.000001 MHz must give SX1272_E_PARAM");
+    CHECK(sx1272_set_frequency(NULL, 868000000UL) == SX1272_E_PARAM, "NULL dev must give SX1272_E_PARAM");
+    CHECK(mock_write_count(0x06) == 0 && mock_write_count(0x07) == 0 && mock_write_count(0x08) == 0,
+          "rejected frequency must not write registers 0x06..0x08");
+    CHECK(sx1272_set_frequency(&dev, 860000000UL) == SX1272_OK, "860 MHz (band edge) must be accepted");
+    CHECK(sx1272_set_frequency(&dev, 1020000000UL) == SX1272_OK, "1020 MHz (band edge) must be accepted");
 }
 
 static void test_set_modem_registers(void) {
@@ -93,39 +115,43 @@ static void test_set_modem_registers(void) {
     CHECK(sx1272_init(&dev) == SX1272_OK, "init failed");
     mock_log_clear();
 
-    /* BW=125kHz (7), CR=4/5 (1), SF=12, CRC on, explicit header, preamble=8, payload=0 */
-    CHECK(sx1272_set_modem(&dev, SX1272_BW_125KHZ, SX1272_CR_4_5, 12,
-                           1, 0, 8, 0) == SX1272_OK, "set_modem failed");
+    /* BW 125 kHz, CR 4/5, SF12, CRC on, explicit header, preamble 8, payload 0 */
+    CHECK(sx1272_set_modem(&dev, SX1272_BW_125KHZ, SX1272_CR_4_5, 12, 1, 0, 8, 0) == SX1272_OK, "set_modem failed");
 
-    /* RegModemConfig1 (0x1D): BW[7:4]=7, CR[3:1]=1, ImplicitHeader[0]=0 -> 0x72 */
-    uint8_t want_mc1 = (SX1272_BW_125KHZ << 4) | (SX1272_CR_4_5 << 1) | 0;
-    CHECK(mock_sx1272.regs[REG_MODEM_CONFIG1] == want_mc1,
-          "RegModemConfig1 = 0x%02X, want 0x%02X (p. 101)", mock_sx1272.regs[REG_MODEM_CONFIG1], want_mc1);
+    /* RegModemConfig1 (0x1D): Bw[7:6]=00, CR[5:3]=001, Implicit[2]=0, RxPayloadCrcOn[1]=1, LowDataRateOptimize[0]=1 -> 0x0B */
+    CHECK(REG(0x1D) == 0x0B,
+          "register 0x1D (RegModemConfig1) = 0x%02X, want 0x0B (BW125, CR4/5, CRC on, LowDataRateOptimize for SF12, p. 111)",
+          REG(0x1D));
+    /* RegModemConfig2 (0x1E): SF[7:4]=12, TxCont[3]=0, AgcAutoOn[2]=1 (reset value kept), SymbTimeout[1:0]=0 -> 0xC4 */
+    CHECK(REG(0x1E) == 0xC4,
+          "register 0x1E (RegModemConfig2) = 0x%02X, want 0xC4 (SF12, AgcAutoOn kept, p. 112)", REG(0x1E));
+    CHECK(REG(0x20) == 0x00 && REG(0x21) == 0x08,
+          "registers 0x20/0x21 (RegPreamble) = 0x%02X%02X, want 0x0008", REG(0x20), REG(0x21));
+    CHECK(REG(0x22) == 0x00, "register 0x22 (RegPayloadLength) = 0x%02X, want 0x00", REG(0x22));
+    CHECK((REG(0x31) & 0x07) == 0x03,
+          "register 0x31 (RegDetectOptimize) low bits = 0x%02X, want 0x03 for SF12 (p. 113)", REG(0x31) & 0x07);
+    CHECK(REG(0x37) == 0x0A,
+          "register 0x37 (RegDetectionThreshold) = 0x%02X, want 0x0A for SF12 (p. 113)", REG(0x37));
+    CHECK(REG(0x26) == 0x00, "register 0x26 does not exist on SX1272 (no RegModemConfig3), got 0x%02X, want 0x00", REG(0x26));
+    CHECK(mock_write_count(0x26) == 0, "driver must not write register 0x26 (no RegModemConfig3 on SX1272)");
 
-    /* RegModemConfig2 (0x1E): SF[7:4]=12, CRC[2]=1, SymbTimeout[1:0]=0 -> 0xC4 */
-    uint8_t want_mc2 = (12 << 4) | (1 << 2) | 0;
-    CHECK(mock_sx1272.regs[REG_MODEM_CONFIG2] == want_mc2,
-          "RegModemConfig2 = 0x%02X, want 0x%02X (p. 102)", mock_sx1272.regs[REG_MODEM_CONFIG2], want_mc2);
+    /* BW 500 kHz, CR 4/8, SF7, no CRC, implicit header, payload 20, preamble 12: LDRO must be off */
+    CHECK(sx1272_set_modem(&dev, SX1272_BW_500KHZ, SX1272_CR_4_8, 7, 0, 1, 12, 20) == SX1272_OK, "set_modem #2 failed");
+    /* Bw=10, CR=100, Implicit=1, CRC=0, LDRO=0 -> 0x80 | 0x20 | 0x04 = 0xA4 */
+    CHECK(REG(0x1D) == 0xA4, "register 0x1D (RegModemConfig1) = 0x%02X, want 0xA4 (BW500, CR4/8, implicit header)", REG(0x1D));
+    CHECK((REG(0x1E) & 0xF0) == 0x70 && (REG(0x1E) & 0x04) == 0x04,
+          "register 0x1E = 0x%02X, want SF7 in [7:4] (0x7_) with AgcAutoOn preserved", REG(0x1E));
+    CHECK(REG(0x22) == 20, "register 0x22 (RegPayloadLength) = %d, want 20", REG(0x22));
 
-    /* RegModemConfig3 (0x26): LowDataRateOptimize for SF11/12 with BW=125kHz -> bit 3=1, AGC auto on -> bit 2=1 -> 0x0C */
-    CHECK((mock_sx1272.regs[REG_MODEM_CONFIG3] & 0x0C) == 0x0C,
-          "RegModemConfig3 must have LowDataRateOptimize=1 and AgcAutoOn=1 for SF12/BW125 (p. 102)");
+    /* SF11 at 250 kHz: no LowDataRateOptimize (mandated only at 125 kHz) */
+    CHECK(sx1272_set_modem(&dev, SX1272_BW_250KHZ, SX1272_CR_4_6, 11, 1, 0, 8, 0) == SX1272_OK, "set_modem #3 failed");
+    CHECK((REG(0x1D) & 0x01) == 0, "register 0x1D bit 0 (LowDataRateOptimize) = 1, want 0 for SF11 at 250 kHz (p. 111)");
 
-    /* RegPreambleMsb/Lsb (0x20/0x21) = 8 */
-    CHECK(mock_sx1272.regs[REG_PREAMBLE_MSB] == 0x00 && mock_sx1272.regs[REG_PREAMBLE_LSB] == 0x08,
-          "Preamble = 0x%02X%02X, want 0x0008 (p. 103)", mock_sx1272.regs[REG_PREAMBLE_MSB], mock_sx1272.regs[REG_PREAMBLE_LSB]);
-
-    /* RegPayloadLength (0x22) = 0 for explicit header */
-    CHECK(mock_sx1272.regs[REG_PAYLOAD_LENGTH] == 0x00,
-          "RegPayloadLength = 0x%02X, want 0x00 for explicit header", mock_sx1272.regs[REG_PAYLOAD_LENGTH]);
-
-    /* RegDetectOptimize (0x31): SF6=0x05, SF7..SF12=0x03 (p. 104) */
-    CHECK(mock_sx1272.regs[REG_DETECT_OPTIMIZE] == 0x03,
-          "RegDetectOptimize = 0x%02X, want 0x03 for SF12", mock_sx1272.regs[REG_DETECT_OPTIMIZE]);
-
-    /* RegDetectionThreshold (0x37): SF6=0x0C, SF7..SF12=0x0A (p. 104) */
-    CHECK(mock_sx1272.regs[REG_DETECTION_THRESHOLD] == 0x0A,
-          "RegDetectionThreshold = 0x%02X, want 0x0A for SF12", mock_sx1272.regs[REG_DETECTION_THRESHOLD]);
+    /* SF6: implicit header, detect optimize 0x05, threshold 0x0C (p. 113) */
+    CHECK(sx1272_set_modem(&dev, SX1272_BW_125KHZ, SX1272_CR_4_5, 6, 1, 1, 8, 10) == SX1272_OK, "set_modem SF6 failed");
+    CHECK((REG(0x31) & 0x07) == 0x05, "register 0x31 (RegDetectOptimize) low bits = 0x%02X, want 0x05 for SF6", REG(0x31) & 0x07);
+    CHECK(REG(0x37) == 0x0C, "register 0x37 (RegDetectionThreshold) = 0x%02X, want 0x0C for SF6", REG(0x37));
+    CHECK((REG(0x31) & 0xF8) == 0xC0, "register 0x31 upper bits = 0x%02X, want 0xC0 preserved", REG(0x31) & 0xF8);
 }
 
 static void test_set_modem_rejects_bad_args(void) {
@@ -134,13 +160,22 @@ static void test_set_modem_rejects_bad_args(void) {
     CHECK(sx1272_init(&dev) == SX1272_OK, "init failed");
     mock_log_clear();
 
-    CHECK(sx1272_set_modem(&dev, 10, SX1272_CR_4_5, 7, 1, 0, 8, 0) == SX1272_E_PARAM, "BW=10 must be rejected");
+    CHECK(sx1272_set_modem(&dev, 3, SX1272_CR_4_5, 7, 1, 0, 8, 0) == SX1272_E_PARAM, "BW=3 (reserved) must be rejected");
+    CHECK(sx1272_set_modem(&dev, 7, SX1272_CR_4_5, 7, 1, 0, 8, 0) == SX1272_E_PARAM,
+          "BW=7 (SX1276 125 kHz code) must be rejected on SX1272");
+    CHECK(sx1272_set_modem(&dev, SX1272_BW_125KHZ, 0, 7, 1, 0, 8, 0) == SX1272_E_PARAM, "CR=0 must be rejected");
     CHECK(sx1272_set_modem(&dev, SX1272_BW_125KHZ, 5, 7, 1, 0, 8, 0) == SX1272_E_PARAM, "CR=5 must be rejected");
     CHECK(sx1272_set_modem(&dev, SX1272_BW_125KHZ, SX1272_CR_4_5, 5, 1, 0, 8, 0) == SX1272_E_PARAM, "SF=5 must be rejected");
     CHECK(sx1272_set_modem(&dev, SX1272_BW_125KHZ, SX1272_CR_4_5, 13, 1, 0, 8, 0) == SX1272_E_PARAM, "SF=13 must be rejected");
+    CHECK(sx1272_set_modem(&dev, SX1272_BW_125KHZ, SX1272_CR_4_5, 6, 1, 0, 8, 0) == SX1272_E_PARAM,
+          "SF6 with explicit header must be rejected (p. 28)");
+    CHECK(sx1272_set_modem(&dev, SX1272_BW_125KHZ, SX1272_CR_4_5, 7, 1, 0, 5, 0) == SX1272_E_PARAM,
+          "preamble 5 must be rejected (minimum 6, p. 27)");
+    CHECK(sx1272_set_modem(&dev, SX1272_BW_125KHZ, SX1272_CR_4_5, 7, 1, 1, 8, 0) == SX1272_E_PARAM,
+          "implicit header with payload length 0 must be rejected (p. 112)");
     CHECK(sx1272_set_modem(NULL, SX1272_BW_125KHZ, SX1272_CR_4_5, 7, 1, 0, 8, 0) == SX1272_E_PARAM, "NULL dev must be rejected");
-    CHECK(mock_write_count(REG_MODEM_CONFIG1) == 0 && mock_write_count(REG_MODEM_CONFIG2) == 0,
-          "rejected config must not touch the bus");
+    CHECK(mock_write_count(0x1D) == 0 && mock_write_count(0x1E) == 0,
+          "rejected config must not write register 0x1D / 0x1E");
 }
 
 static void test_set_tx_power_registers(void) {
@@ -149,94 +184,105 @@ static void test_set_tx_power_registers(void) {
     CHECK(sx1272_init(&dev) == SX1272_OK, "init failed");
     mock_log_clear();
 
-    /* PA_BOOST, max_power=7, output_power=15 (max) -> +20 dBm with PaDac=0x87 */
-    CHECK(sx1272_set_tx_power(&dev, SX1272_PA_SELECT_PABOOST, 7, 15) == SX1272_OK, "set_tx_power failed");
-    CHECK(mock_sx1272.regs[REG_PA_CONFIG] == ((SX1272_PA_SELECT_PABOOST << 7) | (7 << 4) | 15),
-          "RegPaConfig = 0x%02X, want 0x%02X (p. 95)", mock_sx1272.regs[REG_PA_CONFIG], (uint8_t)((SX1272_PA_SELECT_PABOOST << 7) | (7 << 4) | 15));
-    /* PaDac should be 0x87 for +20 dBm on PA_BOOST (p. 96) */
-    CHECK(mock_sx1272.regs[REG_PA_DAC] == 0x87,
-          "RegPaDac = 0x%02X, want 0x87 for +20 dBm PA_BOOST", mock_sx1272.regs[REG_PA_DAC]);
+    /* PA_BOOST, OutputPower 15 -> +17 dBm; +20 dBm option via RegPaDac = 0x87 (p. 106, p. 108) */
+    CHECK(sx1272_set_tx_power(&dev, SX1272_PA_SELECT_PABOOST, 15) == SX1272_OK, "set_tx_power failed");
+    CHECK(REG(0x09) == 0x8F, "register 0x09 (RegPaConfig) = 0x%02X, want 0x8F (PaSelect=1, OutputPower=15, bits 6:4 unused)", REG(0x09));
+    CHECK(REG(0x5A) == 0x87, "register 0x5A (RegPaDac) = 0x%02X, want 0x87 for +20 dBm on PA_BOOST", REG(0x5A));
+    CHECK(mock_write_count(0x0A) == 0, "driver must not touch register 0x0A (RegPaRamp)");
 
-    /* RFO pin, max_power=4, output_power=0 -> low power */
-    mock_log_clear();
-    CHECK(sx1272_set_tx_power(&dev, SX1272_PA_SELECT_RFO, 4, 0) == SX1272_OK, "set_tx_power RFO failed");
-    CHECK(mock_sx1272.regs[REG_PA_CONFIG] == ((0 << 7) | (4 << 4) | 0),
-          "RegPaConfig = 0x%02X for RFO", mock_sx1272.regs[REG_PA_CONFIG]);
-    /* PaDac should be default (0x04) for RFO */
-    CHECK(mock_sx1272.regs[REG_PA_DAC] == 0x04,
-          "RegPaDac = 0x%02X, want 0x04 for RFO", mock_sx1272.regs[REG_PA_DAC]);
+    /* PA_BOOST with less than max power: default PaDac 0x84 */
+    CHECK(sx1272_set_tx_power(&dev, SX1272_PA_SELECT_PABOOST, 10) == SX1272_OK, "set_tx_power PA_BOOST 10 failed");
+    CHECK(REG(0x09) == 0x8A, "register 0x09 (RegPaConfig) = 0x%02X, want 0x8A", REG(0x09));
+    CHECK(REG(0x5A) == 0x84, "register 0x5A (RegPaDac) = 0x%02X, want 0x84 (default) below max power", REG(0x5A));
+
+    /* RFO pin, OutputPower 0 */
+    CHECK(sx1272_set_tx_power(&dev, SX1272_PA_SELECT_RFO, 0) == SX1272_OK, "set_tx_power RFO failed");
+    CHECK(REG(0x09) == 0x00, "register 0x09 (RegPaConfig) = 0x%02X, want 0x00 for RFO, OutputPower 0", REG(0x09));
+    CHECK(REG(0x5A) == 0x84, "register 0x5A (RegPaDac) = 0x%02X, want 0x84 for RFO", REG(0x5A));
+
+    /* RFO with OutputPower 15 must NOT enable the +20 dBm DAC option */
+    CHECK(sx1272_set_tx_power(&dev, SX1272_PA_SELECT_RFO, 15) == SX1272_OK, "set_tx_power RFO 15 failed");
+    CHECK(REG(0x5A) == 0x84, "register 0x5A (RegPaDac) = 0x%02X, want 0x84 (+20 dBm only on PA_BOOST)", REG(0x5A));
+
+    CHECK(sx1272_set_tx_power(&dev, SX1272_PA_SELECT_PABOOST, 16) == SX1272_E_PARAM, "output_power 16 must be rejected");
+    CHECK(sx1272_set_tx_power(&dev, 2, 5) == SX1272_E_PARAM, "pa_select 2 must be rejected");
+    CHECK(sx1272_set_tx_power(NULL, SX1272_PA_SELECT_RFO, 5) == SX1272_E_PARAM, "NULL dev must be rejected");
 }
 
 static void test_set_lna_registers(void) {
     sx1272_dev_t dev;
     mock_sx1272_reset();
     CHECK(sx1272_init(&dev) == SX1272_OK, "init failed");
-    mock_log_clear();
 
-    CHECK(sx1272_set_lna(&dev, 1) == SX1272_OK, "set_lna failed");
-    /* LNA gain = 1 (one step down from max), boost on for HF (p. 96) */
-    CHECK((mock_sx1272.regs[REG_LNA] & 0xE0) == (1 << 5),
-          "RegLna gain bits = 0x%02X, want 0x20 for gain=1", mock_sx1272.regs[REG_LNA] & 0xE0);
-    CHECK((mock_sx1272.regs[REG_LNA] & 0x0C) != 0,
-          "RegLna HF boost bits should be set");
+    /* Manual gain G3, boost on: RegLna = 011 000 11 = 0x63, AgcAutoOn cleared (p. 109, p. 112) */
+    CHECK(sx1272_set_lna(&dev, 3, 1) == SX1272_OK, "set_lna(3,1) failed");
+    CHECK(REG(0x0C) == 0x63, "register 0x0C (RegLna) = 0x%02X, want 0x63 (LnaGain G3, LnaBoost 11)", REG(0x0C));
+    CHECK((REG(0x1E) & 0x04) == 0, "register 0x1E bit 2 (AgcAutoOn) = 1, want 0 with manual LNA gain");
+
+    /* G1, boost off */
+    CHECK(sx1272_set_lna(&dev, 1, 0) == SX1272_OK, "set_lna(1,0) failed");
+    CHECK(REG(0x0C) == 0x20, "register 0x0C (RegLna) = 0x%02X, want 0x20 (G1, no boost)", REG(0x0C));
+
+    /* AGC auto: AgcAutoOn = 1, other RegModemConfig2 bits preserved (SF) */
+    CHECK(sx1272_set_modem(&dev, SX1272_BW_125KHZ, SX1272_CR_4_5, 9, 1, 0, 8, 0) == SX1272_OK, "set_modem failed");
+    CHECK(sx1272_set_lna(&dev, SX1272_LNA_GAIN_AUTO, 0) == SX1272_OK, "set_lna(AUTO) failed");
+    CHECK((REG(0x1E) & 0x04) == 0x04, "register 0x1E bit 2 (AgcAutoOn) = 0, want 1 for LNA gain auto");
+    CHECK((REG(0x1E) & 0xF0) == 0x90, "register 0x1E SF bits = 0x%02X, want 0x90 (SF9 preserved)", REG(0x1E) & 0xF0);
+
+    CHECK(sx1272_set_lna(&dev, 7, 0) == SX1272_E_PARAM, "gain 7 must be rejected");
+    CHECK(sx1272_set_lna(&dev, 1, 2) == SX1272_E_PARAM, "boost 2 must be rejected");
+    CHECK(sx1272_set_lna(NULL, 1, 0) == SX1272_E_PARAM, "NULL dev must be rejected");
 }
 
 static void test_set_mode_transitions(void) {
     sx1272_dev_t dev;
     mock_sx1272_reset();
     CHECK(sx1272_init(&dev) == SX1272_OK, "init failed");
-    mock_log_clear();
 
-    /* Sleep -> Standby */
-    CHECK(sx1272_set_mode(&dev, SX1272_MODE_STANDBY) == SX1272_OK, "set_mode STANDBY failed");
-    CHECK(dev.op_mode == SX1272_MODE_STANDBY, "mode not updated to STANDBY");
-    CHECK((mock_sx1272.regs[REG_OP_MODE] & 0x07) == SX1272_MODE_STANDBY,
-          "RegOpMode mode bits = %d, want %d", mock_sx1272.regs[REG_OP_MODE] & 0x07, SX1272_MODE_STANDBY);
-
-    /* Standby -> TX */
-    mock_log_clear();
-    CHECK(sx1272_set_mode(&dev, SX1272_MODE_TX) == SX1272_OK, "set_mode TX failed");
-    CHECK(dev.op_mode == SX1272_MODE_TX, "mode not updated to TX");
-    CHECK((mock_sx1272.regs[REG_OP_MODE] & 0x07) == SX1272_MODE_TX,
-          "RegOpMode mode bits = %d, want %d", mock_sx1272.regs[REG_OP_MODE] & 0x07, SX1272_MODE_TX);
-
-    /* TX -> RX continuous */
-    mock_log_clear();
-    CHECK(sx1272_set_mode(&dev, SX1272_MODE_RX_CONT) == SX1272_OK, "set_mode RX_CONT failed");
-    CHECK(dev.op_mode == SX1272_MODE_RX_CONT, "mode not updated to RX_CONT");
-    CHECK((mock_sx1272.regs[REG_OP_MODE] & 0x07) == SX1272_MODE_RX_CONT,
-          "RegOpMode mode bits = %d, want %d", mock_sx1272.regs[REG_OP_MODE] & 0x07, SX1272_MODE_RX_CONT);
-
-    /* RX continuous -> Sleep */
-    mock_log_clear();
-    CHECK(sx1272_set_mode(&dev, SX1272_MODE_SLEEP) == SX1272_OK, "set_mode SLEEP failed");
-    CHECK(dev.op_mode == SX1272_MODE_SLEEP, "mode not updated to SLEEP");
+    static const uint8_t seq[] = { SX1272_MODE_STANDBY, SX1272_MODE_FSTX, SX1272_MODE_FSRX,
+                                   SX1272_MODE_RX_CONT, SX1272_MODE_SLEEP };
+    for (unsigned i = 0; i < sizeof seq; i++) {
+        mock_sx1272.tx_pending = 0;
+        CHECK(sx1272_set_mode(&dev, seq[i]) == SX1272_OK, "set_mode %d failed", seq[i]);
+        CHECK(dev.op_mode == seq[i], "dev->op_mode = %d, want %d", dev.op_mode, seq[i]);
+        CHECK((REG(0x01) & 0x07) == seq[i], "register 0x01 mode bits = %d, want %d", REG(0x01) & 0x07, seq[i]);
+        CHECK((REG(0x01) & 0x80) == 0x80, "register 0x01 LongRangeMode bit must be preserved (want 0x80)");
+    }
+    CHECK(sx1272_set_mode(&dev, 8) == SX1272_E_PARAM, "mode 8 must be rejected");
+    CHECK(sx1272_set_mode(NULL, SX1272_MODE_STANDBY) == SX1272_E_PARAM, "NULL dev must be rejected");
 }
 
 static void test_tx_packet(void) {
     sx1272_dev_t dev;
     mock_sx1272_reset();
     CHECK(sx1272_init(&dev) == SX1272_OK, "init failed");
-
-    /* Configure for TX */
     CHECK(sx1272_set_modem(&dev, SX1272_BW_125KHZ, SX1272_CR_4_5, 7, 1, 0, 8, 0) == SX1272_OK, "set_modem failed");
-    CHECK(sx1272_set_tx_power(&dev, SX1272_PA_SELECT_PABOOST, 7, 15) == SX1272_OK, "set_tx_power failed");
-    CHECK(sx1272_set_frequency(&dev, 868100000) == SX1272_OK, "set_frequency failed");
+    CHECK(sx1272_set_tx_power(&dev, SX1272_PA_SELECT_PABOOST, 15) == SX1272_OK, "set_tx_power failed");
+    CHECK(sx1272_set_frequency(&dev, 868100000UL) == SX1272_OK, "set_frequency failed");
 
     mock_log_clear();
     uint8_t payload[] = {0x01, 0x02, 0x03, 0x04, 0x05};
     CHECK(sx1272_tx(&dev, payload, 5) == SX1272_OK, "tx failed");
 
-    /* Verify FIFO write sequence: RegFifoAddrPtr set to TxBase, then 5 bytes to RegFifo */
-    CHECK(mock_write_count(REG_FIFO) >= 1, "payload must be written to RegFifo");
-    CHECK(mock_first_write_to(REG_FIFO_ADDR_PTR) >= 0, "FifoAddrPtr must be set before FIFO write");
-    CHECK(mock_sx1272.regs[REG_PAYLOAD_LENGTH] == 5,
-          "RegPayloadLength = %d, want 5", mock_sx1272.regs[REG_PAYLOAD_LENGTH]);
-    /* Verify mode change to TX was written */
-    CHECK(mock_first_write_to(REG_OP_MODE) >= 0, "OpMode must be written for TX");
-    /* Verify TxDone IRQ was handled (mock auto-sets it, driver clears it) */
-    CHECK(mock_write_count(REG_IRQ_FLAGS) >= 1,
-          "IRQ flags must be written to clear TxDone");
+    int p = mock_first_write_to(0x0D), f = mock_first_write_to(0x00);
+    CHECK(p >= 0 && f >= 0 && p < f, "register 0x0D (RegFifoAddrPtr) must be written before the FIFO (0x00)");
+    CHECK(mock_write_count(0x00) >= 1, "payload must be written to register 0x00 (RegFifo)");
+    CHECK(REG(0x22) == 5, "register 0x22 (RegPayloadLength) = %d, want 5", REG(0x22));
+    CHECK(mock_sx1272.fifo[dev.fifo_tx_base] == 0x01 && mock_sx1272.fifo[dev.fifo_tx_base + 4] == 0x05,
+          "FIFO content at TxBaseAddr wrong, want 01 .. 05");
+    int w = mock_first_write_to(0x01);
+    CHECK(w >= 0, "register 0x01 (RegOpMode) must be written to start TX");
+    CHECK(mock_write_count(0x12) >= 1, "register 0x12 (RegIrqFlags) must be written to clear TxDone");
+    CHECK((REG(0x12) & SX1272_IRQ_TX_DONE) == 0, "TxDone still set in register 0x12 (0x%02X), want cleared", REG(0x12));
+    CHECK((REG(0x01) & 0x07) == SX1272_MODE_STANDBY, "after TX register 0x01 mode = %d, want %d (Standby)",
+          REG(0x01) & 0x07, SX1272_MODE_STANDBY);
+
+    CHECK(sx1272_tx(&dev, NULL, 5) == SX1272_E_PARAM, "NULL data must be rejected");
+    CHECK(sx1272_tx(&dev, payload, 0) == SX1272_E_PARAM, "len 0 must be rejected");
+
+    /* No TxDone ever raised: must time out with SX1272_E_BUS, not hang */
+    mock_sx1272_set_auto_tx_done(0);
+    CHECK(sx1272_tx(&dev, payload, 5) == SX1272_E_BUS, "tx without TxDone must return SX1272_E_BUS");
 }
 
 static void test_rx_packet_success(void) {
@@ -250,25 +296,35 @@ static void test_rx_packet_success(void) {
     CHECK(sx1272_set_modem(&dev, SX1272_BW_125KHZ, SX1272_CR_4_5, 7, 1, 0, 8, 0) == SX1272_OK, "set_modem failed");
     CHECK(sx1272_set_mode(&dev, SX1272_MODE_RX_CONT) == SX1272_OK, "set_mode RX_CONT failed");
 
-    /* Inject a packet: 5 bytes, RSSI=-40 dBm, SNR=10 dB (40 in 0.25 dB steps) */
+    /* 5 bytes, RSSI -40 dBm, SNR +10 dB: raw RegPktRssiValue = 99, raw RegPktSnrValue = 40 (p. 110-111) */
     uint8_t pkt[] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE};
-    mock_sx1272_inject_rx_packet(pkt, 5, -40, 40);
+    mock_sx1272_inject_rx_packet(pkt, 5, -40, 10);
 
     mock_log_clear();
     CHECK(sx1272_rx(&dev, &rx) == SX1272_OK, "rx failed on good packet");
-
     CHECK(rx.len == 5, "rx len = %d, want 5", rx.len);
     CHECK(memcmp(rx.data, pkt, 5) == 0, "rx payload mismatch");
-    CHECK(rx.rssi == -40, "rx rssi = %d, want -40", rx.rssi);
-    CHECK(rx.snr == 10, "rx snr = %d, want 10 (40 * 0.25)", rx.snr);
+    CHECK(REG(0x1A) == 99, "register 0x1A (RegPktRssiValue) = %d, want 99 (-139 + 99 = -40 dBm)", REG(0x1A));
+    CHECK(REG(0x19) == 40, "register 0x19 (RegPktSnrValue) = %d, want 40 (10 dB * 4)", REG(0x19));
+    CHECK(rx.rssi == -40, "rx rssi = %d, want -40 (-139 + 99, p. 111)", rx.rssi);
+    CHECK(rx.snr == 10, "rx snr = %d, want 10 (40 / 4)", rx.snr);
 
-    /* Verify FIFO read from RxBaseAddr */
-    CHECK(mock_first_write_to(REG_FIFO_ADDR_PTR) >= 0, "FifoAddrPtr must be set to RxBaseAddr before FIFO read");
-    CHECK(mock_sx1272.regs[REG_FIFO_ADDR_PTR] == mock_sx1272.fifo_rx_base + 5,
-          "FifoAddrPtr should be RxBaseAddr + packet_len after read");
+    CHECK(mock_first_write_to(0x0D) >= 0, "register 0x0D (RegFifoAddrPtr) must be set before the FIFO read");
+    CHECK(REG(0x10) == REG(0x0F), "register 0x10 (RegFifoRxCurrentAddr) = 0x%02X, want RxBaseAddr 0x%02X", REG(0x10), REG(0x0F));
+    CHECK(REG(0x0D) == (uint8_t)(REG(0x10) + 5),
+          "register 0x0D (RegFifoAddrPtr) = 0x%02X after reading, want 0x%02X (RxCurrentAddr + 5)", REG(0x0D), (uint8_t)(REG(0x10) + 5));
+    CHECK((REG(0x12) & (SX1272_IRQ_RX_DONE | SX1272_IRQ_VALID_HEADER)) == 0,
+          "register 0x12 (RegIrqFlags) = 0x%02X, want RxDone/ValidHeader cleared after rx", REG(0x12));
 
-    /* Verify IRQ flags: RxDone and ValidHeader should be set, then cleared */
-    CHECK(mock_write_count(REG_IRQ_FLAGS) >= 1, "IRQ flags must be cleared after RxDone");
+    /* Negative SNR: -8 dB -> raw 0xE0; RSSI = -139 + raw + snr (p. 111) */
+    mock_sx1272_inject_rx_packet(pkt, 3, -100, -8);
+    CHECK(sx1272_rx(&dev, &rx) == SX1272_OK, "rx failed on 2nd packet");
+    CHECK(REG(0x19) == 0xE0, "register 0x19 (RegPktSnrValue) = 0x%02X, want 0xE0 (-8 dB, two's complement)", REG(0x19));
+    CHECK(rx.snr == -8, "rx snr = %d, want -8", rx.snr);
+    CHECK(rx.rssi == -100, "rx rssi = %d, want -100 (-139 + raw + SNR for SNR < 0)", rx.rssi);
+    CHECK(rx.len == 3, "rx len = %d, want 3", rx.len);
+
+    CHECK(sx1272_rx(&dev, NULL) == SX1272_E_PARAM, "NULL rx must be rejected");
 }
 
 static void test_rx_packet_crc_error(void) {
@@ -282,18 +338,15 @@ static void test_rx_packet_crc_error(void) {
     CHECK(sx1272_set_modem(&dev, SX1272_BW_125KHZ, SX1272_CR_4_5, 7, 1, 0, 8, 0) == SX1272_OK, "set_modem failed");
     CHECK(sx1272_set_mode(&dev, SX1272_MODE_RX_CONT) == SX1272_OK, "set_mode RX_CONT failed");
 
-    /* Inject a packet but mock will simulate CRC error by setting the flag */
     uint8_t pkt[] = {0x11, 0x22, 0x33};
-    mock_sx1272_inject_rx_packet(pkt, 3, -50, 20);
-    /* Manually set CRC error flag for this test */
-    mock_sx1272.irq_flags |= SX1272_IRQ_CRC_ERROR;
-    mock_sx1272.regs[REG_IRQ_FLAGS] = mock_sx1272.irq_flags;
+    mock_sx1272_inject_rx_packet_bad_crc(pkt, 3, -50, 5);
 
     mock_log_clear();
     int rc = sx1272_rx(&dev, &rx);
-    CHECK(rc == SX1272_E_CRC, "rx must return SX1272_E_CRC on CRC error, got %d", rc);
-    /* On CRC error, FIFO should NOT be read (no payload consumed) */
-    CHECK(mock_write_count(REG_FIFO_ADDR_PTR) == 0, "FifoAddrPtr must not be changed on CRC error");
+    CHECK(rc == SX1272_E_CRC, "rx returned %d on payload CRC error, want %d (SX1272_E_CRC)", rc, SX1272_E_CRC);
+    CHECK(mock_write_count(0x0D) == 0, "register 0x0D (RegFifoAddrPtr) must not be written on CRC error");
+    CHECK((REG(0x12) & (SX1272_IRQ_RX_DONE | SX1272_IRQ_CRC_ERROR)) == 0,
+          "register 0x12 (RegIrqFlags) = 0x%02X, want RxDone and PayloadCrcError cleared after CRC error", REG(0x12));
 }
 
 static void test_read_rssi_snr(void) {
@@ -301,18 +354,24 @@ static void test_read_rssi_snr(void) {
     mock_sx1272_reset();
     CHECK(sx1272_init(&dev) == SX1272_OK, "init failed");
 
-    /* Set mock RSSI value (RegRssiValue = RSSI + 157, p. 108) */
-    mock_sx1272.regs[REG_RSSI_VALUE] = 120; /* -37 dBm */
-    mock_sx1272.rssi_value = 120;
-
+    /* RegRssiValue (0x1B): dBm = -139 + value (p. 111) */
+    REG(0x1B) = 120;
     int8_t rssi = sx1272_read_rssi(&dev);
-    CHECK(rssi == -37, "read_rssi = %d, want -37 (RegRssiValue=120)", rssi);
+    CHECK(rssi == -19, "read_rssi = %d, want -19 (register 0x1B = 120, -139 + 120)", rssi);
 
-    /* SNR: RegPktSnrValue is signed 0.25 dB steps (p. 108) */
-    mock_sx1272.regs[REG_PKT_SNR_VALUE] = 40; /* 10 dB */
-    mock_sx1272.pkt_snr = 40;
-    /* No direct SNR read function in API, but we can verify the register is readable */
-    CHECK(sx1272_read_irq(&dev) >= 0, "read_irq works");
+    mock_sx1272_set_rssi(-90); /* raw 49 */
+    CHECK(REG(0x1B) == 49, "mock RegRssiValue = %d, want 49", REG(0x1B));
+    rssi = sx1272_read_rssi(&dev);
+    CHECK(rssi == -90, "read_rssi = %d, want -90", rssi);
+
+    CHECK(sx1272_read_rssi(NULL) == -128, "read_rssi(NULL) must return -128");
+    mock_sx1272_set_bus_error(1);
+    CHECK(sx1272_read_rssi(&dev) == -128, "read_rssi on a failing bus must return -128");
+    mock_sx1272_set_bus_error(0);
+
+    REG(0x12) = SX1272_IRQ_VALID_HEADER | SX1272_IRQ_CAD_DONE;
+    CHECK(sx1272_read_irq(&dev) == (SX1272_IRQ_VALID_HEADER | SX1272_IRQ_CAD_DONE),
+          "read_irq = 0x%02X, want 0x14 (register 0x12)", sx1272_read_irq(&dev));
 }
 
 static void test_clear_irq(void) {
@@ -320,15 +379,12 @@ static void test_clear_irq(void) {
     mock_sx1272_reset();
     CHECK(sx1272_init(&dev) == SX1272_OK, "init failed");
 
-    /* Set some IRQ flags */
-    mock_sx1272.irq_flags = SX1272_IRQ_TX_DONE | SX1272_IRQ_RX_DONE | SX1272_IRQ_VALID_HEADER;
-    mock_sx1272.regs[REG_IRQ_FLAGS] = mock_sx1272.irq_flags;
-
+    REG(0x12) = SX1272_IRQ_TX_DONE | SX1272_IRQ_RX_DONE | SX1272_IRQ_VALID_HEADER;
     CHECK(sx1272_clear_irq(&dev, SX1272_IRQ_TX_DONE | SX1272_IRQ_RX_DONE) == SX1272_OK, "clear_irq failed");
-    CHECK((mock_sx1272.regs[REG_IRQ_FLAGS] & (SX1272_IRQ_TX_DONE | SX1272_IRQ_RX_DONE)) == 0,
-          "TX_DONE and RX_DONE must be cleared, got 0x%02X", mock_sx1272.regs[REG_IRQ_FLAGS]);
-    CHECK((mock_sx1272.regs[REG_IRQ_FLAGS] & SX1272_IRQ_VALID_HEADER) != 0,
-          "VALID_HEADER must remain set");
+    CHECK((REG(0x12) & (SX1272_IRQ_TX_DONE | SX1272_IRQ_RX_DONE)) == 0,
+          "register 0x12 (RegIrqFlags) = 0x%02X, want TxDone and RxDone cleared (write 1 to clear, p. 110)", REG(0x12));
+    CHECK((REG(0x12) & SX1272_IRQ_VALID_HEADER) != 0, "register 0x12 ValidHeader must remain set, got 0x%02X, want 0x10", REG(0x12));
+    CHECK(sx1272_clear_irq(NULL, 1) == SX1272_E_PARAM, "NULL dev must be rejected");
 }
 
 int main(void) {

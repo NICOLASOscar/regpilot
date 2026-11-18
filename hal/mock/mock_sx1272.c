@@ -1,10 +1,10 @@
-/* Register-level SX1272 SPI simulator implementing the SPI half of hal.h.
- * Register map and reset values follow Semtech SX1272 datasheet rev. 4,
- * section 7 (register description) and table 12-19.
+/* Register-level SX1272 SPI simulator implementing the SPI half of hal.h (LoRa register page only).
+ * Register map and reset values follow Semtech SX1272/73 datasheet rev. 4, table 39 and table 41
+ * (p. 90-113).
  *
- * SPI protocol: MSB of address byte is R/W bit (0=write, 1=read).
- * HAL handles CS and the R/W bit; hal_spi_read/write receive the
- * register address without the R/W bit. */
+ * SPI protocol: the HAL handles CS and the R/W bit; hal_spi_read/write receive the register address
+ * without the R/W bit. Burst transfers auto-increment the address, except on RegFifo (0x00) where the
+ * address stays and the FIFO pointer (RegFifoAddrPtr) auto-increments instead. */
 #include "mock_sx1272.h"
 
 #include <string.h>
@@ -14,6 +14,8 @@
 #include "mock_bus.h"
 
 mock_sx1272_t mock_sx1272;
+
+#define R mock_sx1272.regs
 
 static void record(mock_op_t op, uint8_t reg, const uint8_t *data, size_t len) {
     if (mock_log_len >= MOCK_LOG_MAX) return;
@@ -25,22 +27,22 @@ static void record(mock_op_t op, uint8_t reg, const uint8_t *data, size_t len) {
 /* Read-only registers (writes are ignored and counted). */
 static int is_read_only(uint8_t reg) {
     switch (reg) {
-        case REG_FIFO:           /* FIFO data port */
-        case REG_RX_NB_BYTES:
-        case REG_RX_HEADER_CNT_MSB:
-        case REG_RX_HEADER_CNT_LSB:
-        case REG_RX_PACKET_CNT_MSB:
-        case REG_RX_PACKET_CNT_LSB:
-        case REG_MODEM_STAT:
-        case REG_PKT_SNR_VALUE:
-        case REG_PKT_RSSI_VALUE:
-        case REG_RSSI_VALUE:
-        case REG_HOP_CHANNEL:
-        case REG_FEI_MSB:
-        case REG_FEI_MID:
-        case REG_FEI_LSB:
-        case REG_VERSION:
-        case REG_FIFO_RX_BYTE_ADDR:
+        case SX1272_REG_FIFO_RX_CURRENT_ADDR:
+        case SX1272_REG_RX_NB_BYTES:
+        case SX1272_REG_RX_HEADER_CNT_MSB:
+        case SX1272_REG_RX_HEADER_CNT_LSB:
+        case SX1272_REG_RX_PACKET_CNT_MSB:
+        case SX1272_REG_RX_PACKET_CNT_LSB:
+        case SX1272_REG_MODEM_STAT:
+        case SX1272_REG_PKT_SNR_VALUE:
+        case SX1272_REG_PKT_RSSI_VALUE:
+        case SX1272_REG_RSSI_VALUE:
+        case SX1272_REG_HOP_CHANNEL:
+        case SX1272_REG_FIFO_RX_BYTE_ADDR:
+        case SX1272_REG_FEI_MSB:
+        case SX1272_REG_FEI_MID:
+        case SX1272_REG_FEI_LSB:
+        case SX1272_REG_VERSION:
             return 1;
         default:
             return 0;
@@ -50,392 +52,175 @@ static int is_read_only(uint8_t reg) {
 void mock_sx1272_reset(void) {
     memset(&mock_sx1272, 0, sizeof mock_sx1272);
 
-    /* Power-on register defaults (datasheet table 12). */
-    mock_sx1272.regs[REG_FIFO] = 0x00;
-    mock_sx1272.regs[REG_OP_MODE] = 0x09; /* sleep, FSK, low freq mode off */
-    mock_sx1272.regs[REG_FR_MSB] = 0x6C;  /* 434 MHz default */
-    mock_sx1272.regs[REG_FR_MID] = 0x80;
-    mock_sx1272.regs[REG_FR_LSB] = 0x00;
-    mock_sx1272.regs[REG_PA_CONFIG] = 0x4F; /* PA_BOOST, max power, +17 dBm */
-    mock_sx1272.regs[REG_PA_RAMP] = 0x09;   /* 40 us */
-    mock_sx1272.regs[REG_OCP] = 0x2B;       /* 100 mA */
-    mock_sx1272.regs[REG_LNA] = 0x23;       /* max gain, boost on */
-    mock_sx1272.regs[REG_FIFO_ADDR_PTR] = 0x00;
-    mock_sx1272.regs[REG_FIFO_TX_BASE_ADDR] = 0x00;
-    mock_sx1272.regs[REG_FIFO_RX_BASE_ADDR] = 0x00;
-    mock_sx1272.regs[REG_IRQ_FLAGS_MASK] = 0x00;
-    mock_sx1272.regs[REG_IRQ_FLAGS] = 0x00;
-    mock_sx1272.regs[REG_RX_NB_BYTES] = 0x00;
-    mock_sx1272.regs[REG_RX_HEADER_CNT_MSB] = 0x00;
-    mock_sx1272.regs[REG_RX_HEADER_CNT_LSB] = 0x00;
-    mock_sx1272.regs[REG_RX_PACKET_CNT_MSB] = 0x00;
-    mock_sx1272.regs[REG_RX_PACKET_CNT_LSB] = 0x00;
-    mock_sx1272.regs[REG_MODEM_STAT] = 0x00;
-    mock_sx1272.regs[REG_PKT_SNR_VALUE] = 0x00;
-    mock_sx1272.regs[REG_PKT_RSSI_VALUE] = 0x00;
-    mock_sx1272.regs[REG_RSSI_VALUE] = 0x00;
-    mock_sx1272.regs[REG_HOP_CHANNEL] = 0x00;
-    mock_sx1272.regs[REG_MODEM_CONFIG1] = 0x72; /* BW=125kHz, CR=4/5, explicit */
-    mock_sx1272.regs[REG_MODEM_CONFIG2] = 0x74; /* SF=7, CRC on, timeout=0 */
-    mock_sx1272.regs[REG_SYMB_TIMEOUT_LSB] = 0x00;
-    mock_sx1272.regs[REG_PREAMBLE_MSB] = 0x00;
-    mock_sx1272.regs[REG_PREAMBLE_LSB] = 0x08; /* 8 symbols */
-    mock_sx1272.regs[REG_PAYLOAD_LENGTH] = 0x00;
-    mock_sx1272.regs[REG_MAX_PAYLOAD_LENGTH] = 0xFF;
-    mock_sx1272.regs[REG_HOP_PERIOD] = 0x00;
-    mock_sx1272.regs[REG_FIFO_RX_BYTE_ADDR] = 0x00;
-    mock_sx1272.regs[REG_MODEM_CONFIG3] = 0x04; /* AGC auto on */
-    mock_sx1272.regs[REG_FEI_MSB] = 0x00;
-    mock_sx1272.regs[REG_FEI_MID] = 0x00;
-    mock_sx1272.regs[REG_FEI_LSB] = 0x00;
-    mock_sx1272.regs[REG_DETECT_OPTIMIZE] = 0x03; /* SF7..SF12 */
-    mock_sx1272.regs[REG_INVERT_IQ] = 0x27;       /* normal */
-    mock_sx1272.regs[REG_DETECTION_THRESHOLD] = 0x0A; /* SF7..SF12 */
-    mock_sx1272.regs[REG_SYNC_WORD] = 0x12;       /* LoRa default */
-    mock_sx1272.regs[REG_DIO_MAPPING1] = 0x00;
-    mock_sx1272.regs[REG_DIO_MAPPING2] = 0x00;
-    mock_sx1272.regs[REG_VERSION] = SX1272_CHIP_VERSION;
-    mock_sx1272.regs[REG_TCXO] = 0x09;
-    mock_sx1272.regs[REG_PA_DAC] = PA_DAC_DEFAULT;
-    mock_sx1272.regs[REG_FORMER_TEMP] = 0x00;
-    mock_sx1272.regs[REG_BIT_RATE_FRAC] = 0x00;
-    mock_sx1272.regs[REG_AGC_REF] = 0x00;
-    mock_sx1272.regs[REG_AGC_THRESH1] = 0x00;
-    mock_sx1272.regs[REG_AGC_THRESH2] = 0x00;
-    mock_sx1272.regs[REG_AGC_THRESH3] = 0x00;
-    mock_sx1272.regs[REG_AGC_THRESH4] = 0x00;
-    mock_sx1272.regs[REG_AGC_THRESH5] = 0x00;
-    mock_sx1272.regs[REG_AGC_STEP1] = 0x00;
-    mock_sx1272.regs[REG_AGC_STEP2] = 0x00;
-    mock_sx1272.regs[REG_AGC_STEP3] = 0x00;
-    mock_sx1272.regs[REG_AGC_STEP4] = 0x00;
-    mock_sx1272.regs[REG_AGC_STEP5] = 0x00;
-    mock_sx1272.regs[REG_PLL] = 0x00;
+    /* POR state: FSK/OOK mode, Standby (RegOpMode reset 0x01). LoRa reset values from table 41. */
+    R[SX1272_REG_OP_MODE] = 0x01;
+    R[SX1272_REG_FR_MSB] = 0xE4;            /* 0xE4C000 = 915 MHz */
+    R[SX1272_REG_FR_MID] = 0xC0;
+    R[SX1272_REG_FR_LSB] = 0x00;
+    R[SX1272_REG_PA_CONFIG] = 0x0F;         /* RFIO, OutputPower 15 */
+    R[SX1272_REG_PA_RAMP] = 0x19;           /* LowPnTxPllOff = 1, PaRamp 40 us */
+    R[SX1272_REG_OCP] = 0x2B;               /* OCP on, Imax 100 mA */
+    R[SX1272_REG_LNA] = 0x20;               /* G1 (max gain), boost off */
+    R[SX1272_REG_FIFO_TX_BASE_ADDR] = 0x80;
+    R[SX1272_REG_FIFO_RX_BASE_ADDR] = 0x00;
+    R[SX1272_REG_MODEM_CONFIG1] = 0x08;     /* Bw 125 kHz, CR 4/5, explicit header, CRC off */
+    R[SX1272_REG_MODEM_CONFIG2] = 0x74;     /* SF7, AgcAutoOn = 1 */
+    R[SX1272_REG_SYMB_TIMEOUT_LSB] = 0x64;
+    R[SX1272_REG_PREAMBLE_LSB] = 0x08;
+    R[SX1272_REG_PAYLOAD_LENGTH] = 0x01;
+    R[SX1272_REG_MAX_PAYLOAD_LENGTH] = 0xFF;
+    R[SX1272_REG_DETECT_OPTIMIZE] = 0xC3;   /* AutomaticIFOn = 1, reserved 0x40, DetectionOptimize 0x03 */
+    R[SX1272_REG_INVERT_IQ] = 0x26;
+    R[SX1272_REG_DETECTION_THRESHOLD] = SX1272_DETECT_THRESH_SF7_TO_SF12;
+    R[SX1272_REG_SYNC_WORD] = SX1272_SYNC_WORD_LORA;
+    R[SX1272_REG_VERSION] = SX1272_CHIP_VERSION;
+    R[SX1272_REG_PA_DAC] = SX1272_PA_DAC_DEFAULT;
 
-    /* Cache commonly accessed registers. */
-    mock_sx1272.fifo_tx_base = 0x00;
-    mock_sx1272.fifo_rx_base = 0x00;
-    mock_sx1272.fifo_addr_ptr = 0x00;
-    mock_sx1272.irq_flags = 0x00;
-    mock_sx1272.irq_mask = 0x00;
-    mock_sx1272.op_mode = 0x09;
-    mock_sx1272.modem_config1 = 0x72;
-    mock_sx1272.modem_config2 = 0x74;
-    mock_sx1272.modem_config3 = 0x04;
-    mock_sx1272.payload_len = 0x00;
-    mock_sx1272.rx_nb_bytes = 0x00;
-    mock_sx1272.rx_header_cnt_msb = 0x00;
-    mock_sx1272.rx_header_cnt_lsb = 0x00;
-    mock_sx1272.rx_packet_cnt_msb = 0x00;
-    mock_sx1272.rx_packet_cnt_lsb = 0x00;
-    mock_sx1272.pkt_rssi = 0x00;
-    mock_sx1272.pkt_snr = 0x00;
-    mock_sx1272.rssi_value = 0x00;
-    mock_sx1272.modem_stat = 0x00;
-    mock_sx1272.detect_optimize = 0x03;
-    mock_sx1272.detection_threshold = 0x0A;
-    mock_sx1272.invert_iq = 0x27;
-    mock_sx1272.sync_word = 0x12;
-    mock_sx1272.dio_mapping1 = 0x00;
-    mock_sx1272.dio_mapping2 = 0x00;
-    mock_sx1272.version = SX1272_CHIP_VERSION;
-    mock_sx1272.frf_msb = 0x6C;
-    mock_sx1272.frf_mid = 0x80;
-    mock_sx1272.frf_lsb = 0x00;
-    mock_sx1272.tcxo = 0x09;
-    mock_sx1272.pa_dac = PA_DAC_DEFAULT;
-    mock_sx1272.pa_ramp = 0x09;
-    mock_sx1272.ocp = 0x2B;
-    mock_sx1272.lna = 0x23;
-    mock_sx1272.preamble_len = 8;
-    mock_sx1272.max_payload_len = 0xFF;
-    mock_sx1272.hop_period = 0x00;
-    mock_sx1272.symb_timeout = 0x00;
-    mock_sx1272.fei_msb = 0x00;
-    mock_sx1272.fei_mid = 0x00;
-    mock_sx1272.fei_lsb = 0x00;
-
-    mock_sx1272.mock_ro_violations = 0;
-    mock_sx1272.mock_tx_done_auto = 1;
-    mock_sx1272.mock_rx_packet_ready = 0;
-    mock_sx1272.rx_packet_len = 0;
-    mock_sx1272.rx_packet_rssi = 0;
-    mock_sx1272.rx_packet_snr = 0;
-
+    mock_sx1272.tx_done_auto = 1;
     mock_log_clear();
 }
 
-void mock_sx1272_set_version(uint8_t version) {
-    mock_sx1272.regs[REG_VERSION] = version;
-    mock_sx1272.version = version;
+void mock_sx1272_set_version(uint8_t version) { R[SX1272_REG_VERSION] = version; }
+void mock_sx1272_set_bus_error(int enable) { mock_sx1272.bus_error = enable; }
+void mock_sx1272_set_auto_tx_done(int enable) { mock_sx1272.tx_done_auto = enable; }
+int mock_sx1272_ro_violations(void) { return mock_sx1272.ro_violations; }
+
+void mock_sx1272_set_rssi(int8_t rssi_dbm) {
+    R[SX1272_REG_RSSI_VALUE] = (uint8_t)(rssi_dbm - SX1272_RSSI_OFFSET);
 }
 
-void mock_sx1272_inject_rx_packet(const uint8_t *data, uint8_t len, int8_t rssi, int8_t snr) {
-    memcpy(mock_sx1272.rx_packet_data, data, len);
-    mock_sx1272.rx_packet_len = len;
-    mock_sx1272.rx_packet_rssi = rssi;
-    mock_sx1272.rx_packet_snr = snr;
-    mock_sx1272.mock_rx_packet_ready = 1;
+static void queue_packet(const uint8_t *data, uint8_t len, int8_t rssi_dbm, int8_t snr_db, int bad_crc) {
+    int raw = rssi_dbm - SX1272_RSSI_OFFSET;
+    if (snr_db < 0) raw -= snr_db;          /* RSSI = -139 + raw + snr*0.25 for SNR < 0 */
+    if (raw < 0) raw = 0;
+    if (raw > 255) raw = 255;
+    memcpy(mock_sx1272.rx_data, data, len);
+    mock_sx1272.rx_len = len;
+    mock_sx1272.rx_rssi_raw = (uint8_t)raw;
+    mock_sx1272.rx_snr_raw = (int8_t)(snr_db * 4);
+    mock_sx1272.rx_crc_error = bad_crc;
+    mock_sx1272.rx_pending = 1;
 }
 
-void mock_sx1272_set_auto_tx_done(int enable) {
-    mock_sx1272.mock_tx_done_auto = enable;
+void mock_sx1272_inject_rx_packet(const uint8_t *data, uint8_t len, int8_t rssi_dbm, int8_t snr_db) {
+    queue_packet(data, len, rssi_dbm, snr_db, 0);
 }
 
-int mock_sx1272_ro_violations(void) {
-    return mock_sx1272.mock_ro_violations;
+void mock_sx1272_inject_rx_packet_bad_crc(const uint8_t *data, uint8_t len, int8_t rssi_dbm, int8_t snr_db) {
+    queue_packet(data, len, rssi_dbm, snr_db, 1);
 }
 
-/* Update cached shadow registers after a write. */
-static void update_shadows(uint8_t reg, uint8_t val) {
-    switch (reg) {
-        case REG_OP_MODE:
-            mock_sx1272.op_mode = val;
-            break;
-        case REG_FR_MSB:
-            mock_sx1272.frf_msb = val;
-            break;
-        case REG_FR_MID:
-            mock_sx1272.frf_mid = val;
-            break;
-        case REG_FR_LSB:
-            mock_sx1272.frf_lsb = val;
-            break;
-        case REG_FIFO_TX_BASE_ADDR:
-            mock_sx1272.fifo_tx_base = val;
-            break;
-        case REG_FIFO_RX_BASE_ADDR:
-            mock_sx1272.fifo_rx_base = val;
-            break;
-        case REG_FIFO_ADDR_PTR:
-            mock_sx1272.fifo_addr_ptr = val;
-            break;
-        case REG_IRQ_FLAGS:
-            /* Write 1 to clear IRQ flags */
-            mock_sx1272.irq_flags &= ~val;
-            mock_sx1272.regs[REG_IRQ_FLAGS] = mock_sx1272.irq_flags;
-            break;
-        case REG_IRQ_FLAGS_MASK:
-            mock_sx1272.irq_mask = val;
-            break;
-        case REG_MODEM_CONFIG1:
-            mock_sx1272.modem_config1 = val;
-            break;
-        case REG_MODEM_CONFIG2:
-            mock_sx1272.modem_config2 = val;
-            break;
-        case REG_MODEM_CONFIG3:
-            mock_sx1272.modem_config3 = val;
-            break;
-        case REG_PAYLOAD_LENGTH:
-            mock_sx1272.payload_len = val;
-            break;
-        case REG_RX_NB_BYTES:
-            mock_sx1272.rx_nb_bytes = val;
-            break;
-        case REG_RX_HEADER_CNT_MSB:
-            mock_sx1272.rx_header_cnt_msb = val;
-            break;
-        case REG_RX_HEADER_CNT_LSB:
-            mock_sx1272.rx_header_cnt_lsb = val;
-            break;
-        case REG_RX_PACKET_CNT_MSB:
-            mock_sx1272.rx_packet_cnt_msb = val;
-            break;
-        case REG_RX_PACKET_CNT_LSB:
-            mock_sx1272.rx_packet_cnt_lsb = val;
-            break;
-        case REG_PKT_RSSI_VALUE:
-            mock_sx1272.pkt_rssi = (int8_t)val;
-            break;
-        case REG_PKT_SNR_VALUE:
-            mock_sx1272.pkt_snr = (int8_t)val;
-            break;
-        case REG_RSSI_VALUE:
-            mock_sx1272.rssi_value = (int8_t)val;
-            break;
-        case REG_MODEM_STAT:
-            mock_sx1272.modem_stat = val;
-            break;
-        case REG_DETECT_OPTIMIZE:
-            mock_sx1272.detect_optimize = val;
-            break;
-        case REG_DETECTION_THRESHOLD:
-            mock_sx1272.detection_threshold = val;
-            break;
-        case REG_INVERT_IQ:
-            mock_sx1272.invert_iq = val;
-            break;
-        case REG_SYNC_WORD:
-            mock_sx1272.sync_word = val;
-            break;
-        case REG_DIO_MAPPING1:
-            mock_sx1272.dio_mapping1 = val;
-            break;
-        case REG_DIO_MAPPING2:
-            mock_sx1272.dio_mapping2 = val;
-            break;
-        case REG_VERSION:
-            mock_sx1272.version = val;
-            break;
-        case REG_TCXO:
-            mock_sx1272.tcxo = val;
-            break;
-        case REG_PA_DAC:
-            mock_sx1272.pa_dac = val;
-            break;
-        case REG_PA_RAMP:
-            mock_sx1272.pa_ramp = val;
-            break;
-        case REG_OCP:
-            mock_sx1272.ocp = val;
-            break;
-        case REG_LNA:
-            mock_sx1272.lna = val;
-            break;
-        case REG_PREAMBLE_MSB:
-            mock_sx1272.preamble_len = (mock_sx1272.preamble_len & 0x00FF) | ((uint16_t)val << 8);
-            break;
-        case REG_PREAMBLE_LSB:
-            mock_sx1272.preamble_len = (mock_sx1272.preamble_len & 0xFF00) | val;
-            break;
-        case REG_MAX_PAYLOAD_LENGTH:
-            mock_sx1272.max_payload_len = val;
-            break;
-        case REG_HOP_PERIOD:
-            mock_sx1272.hop_period = val;
-            break;
-        case REG_SYMB_TIMEOUT_LSB:
-            mock_sx1272.symb_timeout = val;
-            break;
-        case REG_FEI_MSB:
-            mock_sx1272.fei_msb = val;
-            break;
-        case REG_FEI_MID:
-            mock_sx1272.fei_mid = val;
-            break;
-        case REG_FEI_LSB:
-            mock_sx1272.fei_lsb = val;
-            break;
-        case REG_FIFO_RX_BYTE_ADDR:
-            /* Updated on RxDone, handled specially */
-            break;
-        default:
-            break;
+static int in_rx_mode(void) {
+    uint8_t m = R[SX1272_REG_OP_MODE] & SX1272_OP_MODE_MASK;
+    return m == SX1272_MODE_RX_CONT || m == SX1272_MODE_RX_SINGLE;
+}
+
+static void deliver_packet(void) {
+    uint8_t base = R[SX1272_REG_FIFO_RX_BASE_ADDR];
+    for (unsigned i = 0; i < mock_sx1272.rx_len; i++)
+        mock_sx1272.fifo[(uint8_t)(base + i)] = mock_sx1272.rx_data[i];
+    R[SX1272_REG_FIFO_RX_CURRENT_ADDR] = base;
+    R[SX1272_REG_RX_NB_BYTES] = mock_sx1272.rx_len;
+    R[SX1272_REG_FIFO_RX_BYTE_ADDR] = (uint8_t)(base + mock_sx1272.rx_len);
+    R[SX1272_REG_PKT_RSSI_VALUE] = mock_sx1272.rx_rssi_raw;
+    R[SX1272_REG_PKT_SNR_VALUE] = (uint8_t)mock_sx1272.rx_snr_raw;
+    uint8_t irq = R[SX1272_REG_IRQ_FLAGS];
+    irq |= SX1272_IRQ_RX_DONE | SX1272_IRQ_VALID_HEADER;
+    if (mock_sx1272.rx_crc_error) irq |= SX1272_IRQ_CRC_ERROR;
+    mock_sx1272.regs[SX1272_REG_IRQ_FLAGS] = irq;
+    uint16_t hdr = (uint16_t)((R[SX1272_REG_RX_HEADER_CNT_MSB] << 8) | R[SX1272_REG_RX_HEADER_CNT_LSB]) + 1;
+    R[SX1272_REG_RX_HEADER_CNT_MSB] = (uint8_t)(hdr >> 8);
+    R[SX1272_REG_RX_HEADER_CNT_LSB] = (uint8_t)hdr;
+    if (!mock_sx1272.rx_crc_error) {
+        uint16_t pkt = (uint16_t)((R[SX1272_REG_RX_PACKET_CNT_MSB] << 8) | R[SX1272_REG_RX_PACKET_CNT_LSB]) + 1;
+        R[SX1272_REG_RX_PACKET_CNT_MSB] = (uint8_t)(pkt >> 8);
+        R[SX1272_REG_RX_PACKET_CNT_LSB] = (uint8_t)pkt;
+    }
+    mock_sx1272.rx_pending = 0;
+}
+
+/* Time passes between SPI transfers: events that take time complete when the flags are polled. */
+static void poll_events(void) {
+    if (mock_sx1272.tx_pending && (R[SX1272_REG_OP_MODE] & SX1272_OP_MODE_MASK) == SX1272_MODE_TX) {
+        uint8_t irq = R[SX1272_REG_IRQ_FLAGS];
+        irq |= SX1272_IRQ_TX_DONE;
+        mock_sx1272.regs[SX1272_REG_IRQ_FLAGS] = irq;
+        /* TX returns to Standby by itself (p. 33). */
+        R[SX1272_REG_OP_MODE] = (uint8_t)((R[SX1272_REG_OP_MODE] & ~SX1272_OP_MODE_MASK) | SX1272_MODE_STANDBY);
+        mock_sx1272.tx_pending = 0;
+    }
+    if (mock_sx1272.rx_pending && in_rx_mode()) deliver_packet();
+}
+
+static void write_op_mode(uint8_t val) {
+    uint8_t old = R[SX1272_REG_OP_MODE];
+    uint8_t old_mode = old & SX1272_OP_MODE_MASK;
+    uint8_t new_mode = val & SX1272_OP_MODE_MASK;
+    /* LongRangeMode can only be modified in Sleep; a write in any other mode leaves it unchanged (p. 107).
+     * Bits 5:3 are unused (read 0). */
+    uint8_t lora = (old_mode == SX1272_MODE_SLEEP) ? (val & SX1272_OP_MODE_LONG_RANGE_MODE)
+                                                    : (old & SX1272_OP_MODE_LONG_RANGE_MODE);
+    R[SX1272_REG_OP_MODE] = (uint8_t)(lora | (val & SX1272_OP_MODE_ACCESS_SHARED_REG) | new_mode);
+
+    mock_sx1272.tx_pending = 0;
+    if (new_mode == SX1272_MODE_SLEEP) {
+        /* FIFO is cleared in Sleep; header and packet counters are reset in Sleep (p. 107, p. 110). */
+        memset(mock_sx1272.fifo, 0, sizeof mock_sx1272.fifo);
+        R[SX1272_REG_RX_HEADER_CNT_MSB] = R[SX1272_REG_RX_HEADER_CNT_LSB] = 0;
+        R[SX1272_REG_RX_PACKET_CNT_MSB] = R[SX1272_REG_RX_PACKET_CNT_LSB] = 0;
+    } else if (new_mode == SX1272_MODE_TX) {
+        mock_sx1272.tx_pending = mock_sx1272.tx_done_auto;
     }
 }
 
-/* Handle mode transitions. */
-static void handle_mode_change(uint8_t old_mode, uint8_t new_mode) {
-
-    if (new_mode == SX1272_MODE_TX && old_mode != SX1272_MODE_TX) {
-        /* Entering TX mode: set FIFO addr ptr to TX base, clear IRQ, auto-set TxDone if enabled */
-        mock_sx1272.fifo_addr_ptr = mock_sx1272.fifo_tx_base;
-        mock_sx1272.regs[REG_FIFO_ADDR_PTR] = (uint8_t)mock_sx1272.fifo_tx_base;
-        mock_sx1272.irq_flags = 0x00;
-        mock_sx1272.regs[REG_IRQ_FLAGS] = 0x00;
-        if (mock_sx1272.mock_tx_done_auto) {
-            mock_sx1272.irq_flags |= SX1272_IRQ_TX_DONE;
-            mock_sx1272.regs[REG_IRQ_FLAGS] = mock_sx1272.irq_flags;
-        }
-    } else if (new_mode == SX1272_MODE_RX_CONT && old_mode != SX1272_MODE_RX_CONT) {
-        /* Entering RX continuous: set FIFO addr ptr to RX base, clear IRQ */
-        mock_sx1272.fifo_addr_ptr = mock_sx1272.fifo_rx_base;
-        mock_sx1272.regs[REG_FIFO_ADDR_PTR] = (uint8_t)mock_sx1272.fifo_rx_base;
-        mock_sx1272.irq_flags = 0x00;
-        mock_sx1272.regs[REG_IRQ_FLAGS] = 0x00;
-        /* If a packet was injected, trigger RxDone immediately */
-        if (mock_sx1272.mock_rx_packet_ready) {
-            mock_sx1272.irq_flags |= SX1272_IRQ_RX_DONE | SX1272_IRQ_VALID_HEADER;
-            mock_sx1272.regs[REG_IRQ_FLAGS] = mock_sx1272.irq_flags;
-            /* Populate FIFO with injected packet */
-            memcpy(mock_sx1272.fifo, mock_sx1272.rx_packet_data, mock_sx1272.rx_packet_len);
-            mock_sx1272.rx_nb_bytes = mock_sx1272.rx_packet_len;
-            mock_sx1272.regs[REG_RX_NB_BYTES] = mock_sx1272.rx_nb_bytes;
-            mock_sx1272.regs[REG_FIFO_RX_BYTE_ADDR] = (uint8_t)mock_sx1272.fifo_rx_base;
-            mock_sx1272.pkt_rssi = mock_sx1272.rx_packet_rssi;
-            mock_sx1272.regs[REG_PKT_RSSI_VALUE] = (uint8_t)mock_sx1272.pkt_rssi;
-            mock_sx1272.pkt_snr = mock_sx1272.rx_packet_snr;
-            mock_sx1272.regs[REG_PKT_SNR_VALUE] = (uint8_t)mock_sx1272.pkt_snr;
-            mock_sx1272.rx_packet_cnt_lsb++;
-            mock_sx1272.regs[REG_RX_PACKET_CNT_LSB] = mock_sx1272.rx_packet_cnt_lsb;
-            mock_sx1272.mock_rx_packet_ready = 0;
-        }
-    }
+static int fifo_accessible(void) {
+    return (R[SX1272_REG_OP_MODE] & SX1272_OP_MODE_MASK) != SX1272_MODE_SLEEP;
 }
 
 int hal_spi_write(uint8_t reg, const uint8_t *data, size_t len) {
+    if (mock_sx1272.bus_error) return -1;
     if (data == NULL || len == 0) return -1;
     record(MOCK_WRITE, reg, data, len);
-    uint8_t old_op_mode = mock_sx1272.op_mode & OP_MODE_MASK;
     for (size_t i = 0; i < len; i++) {
-        uint8_t r = (uint8_t)(reg + i);
+        uint8_t r = (reg == SX1272_REG_FIFO) ? SX1272_REG_FIFO : (uint8_t)(reg + i);
         uint8_t val = data[i];
-        if (r == REG_FIFO) {
-            /* FIFO write: write to FIFO at current ptr, increment ptr */
-            if (mock_sx1272.fifo_addr_ptr < SX1272_FIFO_SIZE) {
-                mock_sx1272.fifo[mock_sx1272.fifo_addr_ptr] = val;
-                mock_sx1272.fifo_addr_ptr++;
-                mock_sx1272.regs[REG_FIFO_ADDR_PTR] = (uint8_t)mock_sx1272.fifo_addr_ptr;
+        if (r == SX1272_REG_FIFO) {
+            /* FIFO port: write at FifoAddrPtr, pointer auto-increments (not in Sleep). */
+            if (fifo_accessible()) {
+                mock_sx1272.fifo[R[SX1272_REG_FIFO_ADDR_PTR]] = val;
+                R[SX1272_REG_FIFO_ADDR_PTR]++;
             }
-            continue;
+        } else if (is_read_only(r)) {
+            mock_sx1272.ro_violations++;
+        } else if (r == SX1272_REG_IRQ_FLAGS) {
+            R[r] &= (uint8_t)~val;          /* write 1 to clear */
+        } else if (r == SX1272_REG_OP_MODE) {
+            write_op_mode(val);
+        } else {
+            R[r] = val;
         }
-        if (is_read_only(r)) {
-            mock_sx1272.mock_ro_violations++;
-            continue;
-        }
-        mock_sx1272.regs[r] = val;
-        update_shadows(r, val);
-    }
-    /* Handle mode change if RegOpMode was written */
-    if (reg <= REG_OP_MODE && reg + len > REG_OP_MODE) {
-        handle_mode_change(old_op_mode, mock_sx1272.op_mode & OP_MODE_MASK);
     }
     return 0;
 }
 
 int hal_spi_read(uint8_t reg, uint8_t *data, size_t len) {
+    if (mock_sx1272.bus_error) return -1;
     if (data == NULL || len == 0) return -1;
-
-    /* Special handling for FIFO multi-byte read: all bytes come from FIFO register */
-    if (reg == REG_FIFO) {
-        for (size_t i = 0; i < len; i++) {
-            if (mock_sx1272.fifo_addr_ptr < SX1272_FIFO_SIZE) {
-                data[i] = mock_sx1272.fifo[mock_sx1272.fifo_addr_ptr];
-                mock_sx1272.fifo_addr_ptr++;
-                mock_sx1272.regs[REG_FIFO_ADDR_PTR] = (uint8_t)mock_sx1272.fifo_addr_ptr;
+    /* Events (TX completion, packet arrival) show up when RegIrqFlags is polled. */
+    if (reg != SX1272_REG_FIFO && reg <= SX1272_REG_IRQ_FLAGS && (size_t)reg + len > SX1272_REG_IRQ_FLAGS)
+        poll_events();
+    for (size_t i = 0; i < len; i++) {
+        if (reg == SX1272_REG_FIFO) {
+            if (fifo_accessible()) {
+                data[i] = mock_sx1272.fifo[R[SX1272_REG_FIFO_ADDR_PTR]];
+                R[SX1272_REG_FIFO_ADDR_PTR]++;
             } else {
                 data[i] = 0x00;
             }
+        } else {
+            data[i] = R[(uint8_t)(reg + i)];
         }
-        record(MOCK_READ, reg, data, len);
-        return 0;
-    }
-
-    for (size_t i = 0; i < len; i++) {
-        uint8_t r = (uint8_t)(reg + i);
-        data[i] = mock_sx1272.regs[r];
     }
     record(MOCK_READ, reg, data, len);
-
-    /* Special handling: reading RegIrqFlags in RX mode with packet ready */
-    if (reg <= REG_IRQ_FLAGS && reg + len > REG_IRQ_FLAGS) {
-        if ((mock_sx1272.op_mode & OP_MODE_MASK) == SX1272_MODE_RX_CONT &&
-            mock_sx1272.mock_rx_packet_ready) {
-            mock_sx1272.irq_flags |= SX1272_IRQ_RX_DONE | SX1272_IRQ_VALID_HEADER;
-            mock_sx1272.regs[REG_IRQ_FLAGS] = mock_sx1272.irq_flags;
-            memcpy(mock_sx1272.fifo, mock_sx1272.rx_packet_data, mock_sx1272.rx_packet_len);
-            mock_sx1272.rx_nb_bytes = mock_sx1272.rx_packet_len;
-            mock_sx1272.regs[REG_RX_NB_BYTES] = mock_sx1272.rx_nb_bytes;
-            mock_sx1272.regs[REG_FIFO_RX_BYTE_ADDR] = (uint8_t)mock_sx1272.fifo_rx_base;
-            mock_sx1272.pkt_rssi = mock_sx1272.rx_packet_rssi;
-            mock_sx1272.regs[REG_PKT_RSSI_VALUE] = (uint8_t)mock_sx1272.pkt_rssi;
-            mock_sx1272.pkt_snr = mock_sx1272.rx_packet_snr;
-            mock_sx1272.regs[REG_PKT_SNR_VALUE] = (uint8_t)mock_sx1272.pkt_snr;
-            mock_sx1272.rx_packet_cnt_lsb++;
-            mock_sx1272.regs[REG_RX_PACKET_CNT_LSB] = mock_sx1272.rx_packet_cnt_lsb;
-            mock_sx1272.mock_rx_packet_ready = 0;
-        }
-    }
     return 0;
 }

@@ -182,8 +182,8 @@ def test_undeclared_constants_mapped_to_header_defines():
 
 
 def test_undeclared_hint_uses_spec_header():
-    err = "x.c:126:12: error: ‘REG_MODEM_CONFIG_3’ undeclared (first use in this function)\n"
-    assert "REG_MODEM_CONFIG_3 -> SX1272_REG_MODEM_CONFIG3" in _stall_hints(err, "sx1272")
+    err = "x.c:126:12: error: ‘REG_MODEM_CONFIG_2’ undeclared (first use in this function)\n"
+    assert "REG_MODEM_CONFIG_2 -> SX1272_REG_MODEM_CONFIG2" in _stall_hints(err, "sx1272")
 
 
 HANGING = """#include "sx1272.h"
