@@ -23,7 +23,7 @@
 \title{RegPilot~: un agent local datasheet $\rightarrow$ driver C testé\\[0.3em]
 \large Étude d'adéquation au matériel (version de travail)}
 \author{Oscar Nicolas}
-\date{Version du 16 novembre 2026}
+\date{Version du 18 novembre 2026}
 
 \input{data/full_runs_macros.tex}
 \begin{document}
@@ -101,6 +101,21 @@ L'agent n'écrit jamais ses propres tests. Le banc comprend~:
 passe 8/8 tests (43/43 vérifications) sans aucun signalement d'ASan ni d'UBSan. Cette validation a révélé
 un comportement indéfini (décalage à gauche d'une valeur négative) dans la première version de la référence,
 corrigé depuis.
+
+\paragraph{Erratum (18~novembre~2026) : banc SX1272.}\label{sec:bench_erratum} Le banc SX1272 utilisé jusqu'au commit \code{e57c70b} (spécification \code{specs/sx1272.h}, mock et tests)
+reprenait des registres du SX1276 et non du SX1272~: répartition des champs entre \code{RegModemConfig1}, \code{RegModemConfig2} et \code{RegModemConfig3},
+bande de fréquence et bit \code{LowFrequencyModeOn}, valeurs de \code{RegPaRamp} et \code{RegPaDac}, constante de conversion du RSSI.
+Le commit \code{09568f9} réécrit le banc d'après la datasheet SX1272 (bande \SIrange{860}{1020}{MHz}, \code{RegPaRamp}~=~\code{0x0A}, \code{RegPaDac}~=~\code{0x5A},
+RSSI~=~$-139$~+~valeur lue). Le nouveau banc compte 14~tests et 169~vérifications~; la référence écrite à la main les passe tous, sans signalement d'ASan ni d'UBSan,
+et un driver vide en passe 0 (27~vérifications sur 169). Conséquences pour ce document~:
+\begin{itemize}
+  \item tous les résultats SX1272 rapportés ici (campagnes RTX~5080 n\textsuperscript{o}~1 à~5, exécutions de la boucle automatique, mode pas à pas)
+        mesurent la conformité à un banc SX1276, pas au SX1272~; ils restent valables comme comparaison entre matériels et entre versions de la boucle, pas comme mesure de justesse du driver~;
+  \item le driver SX1272 du 12~novembre (14/14 sur l'ancien banc, section~\ref{sec:harness}) ne compile pas avec la nouvelle spécification
+        (prototypes de \code{sx1272\_set\_lna} et \code{sx1272\_set\_tx\_power} modifiés, constantes SX1276 absentes)~;
+  \item dans les 26~runs SX1272 des campagnes~4 et~5 dont les tests s'exécutent, \code{set\_modem\_registers} et \code{rx\_packet\_success} échouent dans les 26~cas.
+        Ces deux tests vérifiaient des valeurs SX1276~; une partie des échecs du SX1272 vient donc du banc et non du modèle. Une campagne sur le banc corrigé reste à faire.
+\end{itemize}
 
 \subsection{Garde-fous de la boucle}
 Chaque appel au modèle utilise $T=0$, une seed fixe (42), \code{num\_ctx}~$=8192$ et \code{num\_predict}~$\le 4096$.
@@ -502,7 +517,7 @@ SX1272 (14) & Qwen3 14B & 3 & 0 & 0 & 0 & 7 & 2/11 & 10/11 \\
 \end{tabular}
 \caption{Campagnes RTX~5080 n\textsuperscript{o}~3 (commit \code{851e10f}), 4 (Lot~A, \code{b64a9c7}) et 5 (Lots~A+B, \code{65cc595}), 11~runs par ligne, $T=0{,}7$, graines 1 à 11. « Compilent »~: le résultat livré compile
 (les tests s'exécutent, plantent ou bloquent). « Blocages »~: runs arrêtés par la garde anti-blocage (2~renvois en campagne~3, 3 ensuite). Le 14B n'a pas été rejoué en campagne~5.
-Données par run~: \code{data/rtx5080\_campaign4.csv}, \code{data/rtx5080\_campaign5.csv} (générées par \code{bench/campaign\_csv.py}).}
+Données par run~: \code{data/rtx5080\_campaign4.csv}, \code{data/rtx5080\_campaign5.csv} (générées par \code{bench/campaign\_csv.py}). Lignes SX1272~: ancien banc SX1276 (voir l'erratum, section~\ref{sec:bench_erratum}).}
 \label{tab:rtx5080_c45}
 \end{table}
 
@@ -837,7 +852,7 @@ de la boucle agent ou du harnais (indices de compilation, rappel du contrat des 
 \begin{itemize}
   \item \textbf{SX1272} : après 43~runs en échec sur le M2, le run du 12~novembre lancé au commit \code{a3ed24e} (33~commits après \code{dad8207})
         réussit~: \textbf{14 tests sur 14, 90 vérifications sur 90}, en 7~tentatives et \SI{2295}{s} (dont \SI{2274}{s} d'inférence),
-        avec 7~recherches dans la datasheet et 9~lectures de page. Sur la RTX~5080, avec l'ancienne boucle, aucun des 9~runs SX1272 ne compile.
+        avec 7~recherches dans la datasheet et 9~lectures de page. Ce résultat porte sur l'ancien banc SX1276~; le driver ne compile pas avec le banc corrigé (section~\ref{sec:bench_erratum}). Sur la RTX~5080, avec l'ancienne boucle, aucun des 9~runs SX1272 ne compile.
   \item \textbf{BME280} : sur les runs de la branche \code{autoloop} qui exécutent les tests, le meilleur score était 5~tests sur 8 (28/43 vérifications),
         atteint 10~fois sur le M2 et la GTX~1050~Ti~; dans la nuit du 13 au 14~novembre, trois runs sur le M2 atteignent 7~tests sur 8 (31/43 vérifications). Les échecs restants portent sur les formules de compensation
         (dépassements d'entiers signés) et l'indexation des octets de calibration. Le 15~novembre, après 104~runs BME280 en échec et 20~correctifs
@@ -972,6 +987,7 @@ Les valeurs de mémoire au pic et de consommation électrique n'ont pas été me
   \item La campagne n\textsuperscript{o}~3 n'a pas de bras à $T=0$ sur la RTX~5080~: l'écart avec les succès obtenus à $T=0$ sur le M2 ne peut pas être attribué à la température seule.
         Dix runs du 14B lancés avant que le modèle soit présent sur le pod ont échoué en 404 et sont exclus de ce décompte.
         Les « tests passés » sont ceux de la dernière tentative~; la meilleure tentative d'un run peut être meilleure (9~runs sur 66).
+  \item Jusqu'au commit \code{09568f9}, le banc SX1272 vérifiait des registres du SX1276 (section~\ref{sec:bench_erratum})~: les résultats SX1272 de ce document ne mesurent pas la conformité au SX1272.
   \item Les trois modèles de la RTX~5080 ont été chargés l'un après l'autre (un seul modèle en VRAM à la fois)~; le comportement avec plusieurs modèles résidents n'a pas été testé.
 \end{itemize}
 
@@ -980,6 +996,7 @@ Les valeurs de mémoire au pic et de consommation électrique n'ont pas été me
   \item Corriger la dégénérescence : pénalité de répétition, génération du driver fonction par fonction, et arrêt
         anticipé quand des n-grammes se répètent.
   \item Répéter le run BME280 réussi (8/8, commit \code{1c65b7b}) et vérifier que le SX1272 passe toujours 14/14 avec la même version de la boucle, pour estimer un taux de réussite (la campagne n\textsuperscript{o}~3 à $T=0{,}7$ n'observe aucune réussite sur 66~runs)~; atteindre 11/11 en mode pas à pas (meilleur~: 5/11).
+  \item Rejouer le SX1272 sur le banc corrigé (commit \code{09568f9}), au moins 11~graines par taille, avec un bras à $T=0$.
   \item Débloquer le SX1272 (aucun run au-delà de 11~tests sur 14 en trois campagnes, résultats du 4B identiques avec et sans Lot~B, section~\ref{sec:rtx5080_c45})~; rejouer le 14B avec le Lot~B et ajouter un bras à $T=0$.
   \item Répéter chaque configuration pas à pas (au moins 3~lancements) et comparer des variantes de modèle équivalentes (Instruct-2507 aux trois tailles)
         pour séparer l'effet de la taille de celui de la variante~; mesurer la puissance et la VRAM sur la 3060.
@@ -996,7 +1013,7 @@ et les modèles 8B et 14B tiennent aussi entièrement en VRAM, le 14B à \SI{80}
 bande passante mémoire. En revanche, sur les \runsdone~runs complets sur la RTX~5080, aucun ne produit un driver qui passe tous les tests~: le meilleur résultat est de
 3~tests sur 8 pour le BME280 avec Qwen3~8B, les runs du 4B échouent tous à la compilation, et aucun run du 14B ne passe un seul test. Une troisième campagne (66~runs, $T=0{,}7$, 11~graines, boucle du commit \code{851e10f}) ne produit aucune réussite non plus, et le 4B n'y est pas battu par le 8B ni le 14B (section~\ref{sec:rtx5080_c3}). Avec les correctifs des Lots~A et~B, la campagne n\textsuperscript{o}~5 obtient le premier driver complet sur la RTX~5080 (Qwen3~4B, BME280, 8/8~; 1~réussite sur 44~runs, section~\ref{sec:rtx5080_c45}). Le matériel n'est donc plus le facteur
 limitant~; le levier est la boucle agent elle-même~: avec une version plus récente de cette boucle, Qwen3~4B
-sur le M2 8~Go a produit un driver SX1272 qui passe 14 tests sur 14, puis un driver BME280 qui passe 8 tests sur 8 (un run réussi par composant, section~\ref{sec:harness}).
+sur le M2 8~Go a produit un driver SX1272 qui passe 14 tests sur 14 (sur l'ancien banc, qui vérifiait des registres du SX1276~; section~\ref{sec:bench_erratum}), puis un driver BME280 qui passe 8 tests sur 8 (un run réussi par composant, section~\ref{sec:harness}).
 Le mode pas à pas, où le harnais fournit le squelette et où le modèle écrit une fonction à la fois, rend la réussite partielle mesurable
 (5 tests sur 11 avec le 4B et avec le 14B, un seul lancement par configuration, section~\ref{sec:stepwise}).
 
