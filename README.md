@@ -4,7 +4,9 @@
 
 Projet pour l'ASUS Agent Computer Challenge (catégorie Developer).
 
-<!-- TODO : GIF de démo (run BME280 en accéléré) -->
+![Démo : run BME280 réel, accéléré](docs/img/demo-bme280.gif)
+
+*Rejeu accéléré d'un run réel (campagne 5, 16/11, RTX 5080 louée) : 6 recherches dans la datasheet, 7 tentatives, 8/8 tests en 148 s. Chaque ligne vient du `trace.jsonl` du run ; GIF généré par `bench/replay_gif.py`, sans appel au LLM.*
 
 ## Pourquoi
 
