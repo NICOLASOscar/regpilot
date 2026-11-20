@@ -8,6 +8,8 @@ Projet pour l'ASUS Agent Computer Challenge (catégorie Developer).
 
 *Rejeu accéléré d'un run réel (campagne 5, 16/11, RTX 5080 louée) : 6 recherches dans la datasheet, 7 tentatives, 8/8 tests en 148 s. Chaque ligne vient du `trace.jsonl` du run ; GIF généré par `bench/replay_gif.py`, sans appel au LLM.*
 
+🎬 **Vidéo de présentation (1:57, sous-titres FR)** : [regpilot-pitch.mp4](https://github.com/NICOLASOscar/regpilot/releases/download/video-pitch/regpilot-pitch.mp4) · [page de la release](https://github.com/NICOLASOscar/regpilot/releases/tag/video-pitch)
+
 ## Pourquoi
 
 Écrire un driver, c'est passer des heures dans une datasheet de 130 pages à chercher des adresses de registres, des masques de bits et des formules de conversion. En entreprise, ce firmware est souvent confidentiel : pas question de l'envoyer à une API cloud. RegPilot fait tourner tout l'agent sur la machine du développeur.
