@@ -4,7 +4,7 @@
 
 Projet pour l'ASUS Agent Computer Challenge (catégorie Developer).
 
-<!-- TODO : GIF de démo (run SX1272 en accéléré) -->
+<!-- TODO : GIF de démo (run BME280 en accéléré) -->
 
 ## Pourquoi
 
@@ -26,10 +26,12 @@ Les tests C sont écrits à la main, jamais par l'agent. Ils tournent contre un 
 
 | Composant | Bus | Meilleur résultat | Modèle | Machine |
 |---|---|---|---|---|
-| Semtech SX1272 (LoRa) | SPI | ✅ **14/14 tests (90/90 vérifications)**, 7 tentatives, 38 min | Qwen3 4B Q4_K_M | MacBook Air M2 8 Go |
+| Semtech SX1272 (LoRa), banc corrigé | SPI | ❌ 0 réussite sur 17 runs, au mieux 6/14 tests (130/169 vérifications) | Qwen3 4B Q4_K_M | RTX 5080 16 Go (louée) |
+| Semtech SX1272 (LoRa), ancien banc ⚠️ | SPI | 14/14 tests (90/90 vérifications), 7 tentatives, 38 min — banc qui vérifiait des registres du SX1276, voir l'erratum | Qwen3 4B Q4_K_M | MacBook Air M2 8 Go |
 | Bosch BME280 (capteur) | I²C | ✅ **8/8 tests (43/43 vérifications)**, 7 tentatives, 17 min | Qwen3 4B Q4_K_M | MacBook Air M2 8 Go |
+| Bosch BME280 (capteur) | I²C | ✅ **8/8 tests (43/43 vérifications)**, 7 tentatives, 2 min 30 (1 réussite sur 44 runs, campagne 5) | Qwen3 4B Q4_K_M | RTX 5080 16 Go (louée) |
 
-Ces résultats viennent de la branche `autoloop`. Une boucle d'amélioration y relance l'agent et corrige la boucle agent ou le harnais après chaque série d'échecs, sans changer le modèle. Le run SX1272 réussi a été lancé au commit `a3ed24e`, après 43 runs en échec ; le run BME280 réussi au commit `1c65b7b`, après 104 runs en échec. Ce sont des premiers succès, pas encore des taux de réussite.
+Ces résultats viennent de la branche `autoloop`. Une boucle d'amélioration y relance l'agent et corrige la boucle agent ou le harnais après chaque série d'échecs, sans changer le modèle. Le run SX1272 réussi a été lancé au commit `a3ed24e`, après 43 runs en échec ; le run BME280 réussi au commit `1c65b7b`, après 104 runs en échec. Ce sont des premiers succès, pas encore des taux de réussite. Le 18 novembre, le banc SX1272 s'est révélé reprendre des registres du SX1276 ; il a été réécrit d'après la datasheet SX1272 (14 tests, 169 vérifications, la référence écrite à la main les passe tous), et le driver du 12 novembre ne compile pas avec le banc corrigé (erratum, section 2 de [l'étude](docs/hardware-study.pdf)).
 
 ### Étude matérielle
 
