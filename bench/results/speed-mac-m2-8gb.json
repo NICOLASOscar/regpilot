@@ -1,6 +1,6 @@
 {
   "label": "mac-m2-8gb",
-  "host": "http://100.112.166.114:11434",
+  "host": "http://<tailnet>:11434",
   "model": "qwen3:4b-instruct-2507-q4_K_M",
   "num_ctx": 8192,
   "runs": [

@@ -1,6 +1,6 @@
 {
   "label": "gtx1050ti-4gb",
-  "host": "http://100.95.238.81:11434",
+  "host": "http://<tailnet>:11434",
   "model": "qwen3:4b-instruct-2507-q4_K_M",
   "num_ctx": 8192,
   "runs": [
