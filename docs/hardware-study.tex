@@ -23,7 +23,7 @@
 \title{RegPilot~: un agent local datasheet $\rightarrow$ driver C testé\\[0.3em]
 \large Étude d'adéquation au matériel (version de travail)}
 \author{Oscar Nicolas}
-\date{Version du 18 novembre 2026}
+\date{Version du 20 novembre 2026}
 
 \input{data/full_runs_macros.tex}
 \begin{document}
@@ -43,6 +43,7 @@ Ces runs utilisent une version figée de la boucle agent. Avec une version plus 
 produit à température~0 un driver SX1272 qui passe 14 tests sur 14 (90/90 vérifications, sur un banc qui vérifiait par erreur des registres du SX1276~; erratum section~\ref{sec:bench_erratum}), puis un driver BME280 qui passe 8 tests sur 8 (section~\ref{sec:harness}).
 Ces deux succès sont toutefois isolés : dans une troisième campagne sur la RTX~5080 avec cette version de la boucle, à température~0,7 et sur
 11~graines par configuration (66~runs valides), \textbf{aucun run ne réussit} (section~\ref{sec:rtx5080_c3}) ; le 4B n'y est pas battu par le 8B ni par le 14B.
+Sur le banc SX1272 corrigé, une sixième campagne (17~runs, 4B et 8B, $T=0$ et $T=0{,}7$) ne produit aucune réussite non plus (meilleur run~: 6~tests sur 14, section~\ref{sec:rtx5080_c6}).
 Les points non mesurés sont signalés comme tels.
 \textbf{Aucun chiffre de ce document n'est estimé ou extrapolé} : tous viennent des traces
 d'exécution versionnées.
@@ -114,7 +115,7 @@ et un driver vide en passe 0 (27~vérifications sur 169). Conséquences pour ce 
   \item le driver SX1272 du 12~novembre (14/14 sur l'ancien banc, section~\ref{sec:harness}) ne compile pas avec la nouvelle spécification
         (prototypes de \code{sx1272\_set\_lna} et \code{sx1272\_set\_tx\_power} modifiés, constantes SX1276 absentes)~;
   \item dans les 26~runs SX1272 des campagnes~4 et~5 dont les tests s'exécutent, \code{set\_modem\_registers} et \code{rx\_packet\_success} échouent dans les 26~cas.
-        Ces deux tests vérifiaient des valeurs SX1276~; une partie des échecs du SX1272 vient donc du banc et non du modèle. Une campagne sur le banc corrigé reste à faire.
+        Ces deux tests vérifiaient des valeurs SX1276~; une partie des échecs du SX1272 vient donc du banc et non du modèle. La campagne n\textsuperscript{o}~6 rejoue le SX1272 sur le banc corrigé (section~\ref{sec:rtx5080_c6}).
 \end{itemize}
 
 \subsection{Garde-fous de la boucle}
@@ -533,6 +534,39 @@ en 7~tentatives et \SI{149}{s}. C'est le premier driver complet obtenu sur la RT
         assez tôt pour modifier la trajectoire de ces runs.
 \end{itemize}
 Les deux campagnes n'ont pas de bras à $T=0$~; elles ne séparent donc toujours pas l'effet de la température de celui du matériel.
+
+\subsection{Campagne RTX~5080 n\textsuperscript{o}~6 : SX1272 sur le banc corrigé}\label{sec:rtx5080_c6}
+La campagne n\textsuperscript{o}~6 rejoue le SX1272 sur le banc conforme à la datasheet SX1272 (commit \code{09568f9}, section~\ref{sec:bench_erratum}), avec la boucle du commit \code{965cdc8} (Lots~A et~B inclus),
+sur une RTX~5080 16~Go louée sur RunPod Community Cloud, le 18~novembre 2026 de 13\,h\,57 à 16\,h\,57~UTC. Le plan prévoyait 24~runs~: Qwen3~4B et~8B, un bras à $T=0$ (graine~42) et 11~graines à $T=0{,}7$ (\code{top\_p}~0,8, \code{top\_k}~20).
+Le pod a atteint la durée maximale fixée (\SI{3}{h}, plafond budgétaire) pendant le 18\textsuperscript{e}~run~: \textbf{17~runs sont complets} (4B~: $T=0$ et graines 1 à 8~; 8B~: $T=0$ et graines 1 à 7), le run 8B graine~8 est interrompu et exclu.
+
+\begin{table}[h]\centering\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrrrrrrrr@{}}
+\toprule
+Modèle & $T$ & Runs & Réussis & \multicolumn{3}{c}{Tests passés (sur 14)} & Compilent & Blocages & Durée méd. \\
+\cmidrule(lr){5-7}
+ & & & & min & méd. & max & & & \\
+\midrule
+Qwen3 4B & 0   & 1 & 0 & \multicolumn{3}{c}{0} & 0/1 & 0/1 & \SI{406}{s} \\
+         & 0,7 & 8 & 0 & 0 & 1,5 & 6 & 5/8 & 4/8 & \SI{313}{s} \\
+Qwen3 8B & 0   & 1 & 0 & \multicolumn{3}{c}{0} & 0/1 & 0/1 & \SI{1343}{s} \\
+         & 0,7 & 7 & 0 & 0 & 0 & 0 & 0/7 & 3/7 & \SI{967}{s} \\
+\bottomrule
+\end{tabular}
+\caption{Campagne RTX~5080 n\textsuperscript{o}~6, SX1272 sur le banc corrigé (14~tests, 169~vérifications), boucle du commit \code{965cdc8}. « Compilent »~: le résultat livré compile (un run 4B plante sous AddressSanitizer dans \code{set\_mode\_transitions}).
+« Blocages »~: runs arrêtés par la garde anti-blocage (3~renvois). Données par run~: \code{data/rtx5080\_campaign6.csv}.}
+\label{tab:rtx5080_c6}
+\end{table}
+
+\paragraph{Résultat.} Aucun des 17~runs ne réussit. Le meilleur run est Qwen3~4B, graine~3~: 6~tests sur 14 (130~vérifications sur 169).
+\begin{itemize}
+  \item \emph{Bras à $T=0$.} Les deux modèles échouent à la compilation (4B en 3~tentatives, 8B en 5). Le run du 4B sur le M2 à $T=0$ qui passait 14/14 sur l'ancien banc n'a donc pas d'équivalent sur le banc corrigé avec cette boucle.
+  \item \emph{Qwen3~8B.} Aucun des 8~runs ne livre un driver qui compile, et 4~runs à $T=0{,}7$ n'atteignent pas une seule compilation~: le modèle épuise son budget de tours (48~tours pour la graine~2, \num{144299}~tokens générés) ou est arrêté par la garde de troncature (graine~6, après 2~tours).
+        Les runs du 8B durent 3,1~fois plus que ceux du 4B en médiane à $T=0{,}7$ (\SI{967}{s} contre \SI{313}{s}) et représentent \SI{74}{\percent} du temps de la campagne.
+  \item \emph{Qwen3~4B.} Le 4B reste le seul modèle dont des runs passent des tests (4~runs sur 9, entre 3 et 6~tests), comme dans les campagnes~3 à~5.
+\end{itemize}
+Les résultats SX1272 des campagnes~3 à~5 ne sont pas comparables à ceux-ci~: ils portaient sur l'ancien banc (registres du SX1276). Sur le banc corrigé, avec 9 et 8~runs par modèle, le taux de réussite reste observé nul~; il n'est pas estimé.
 
 \subsection{Exécutions de la boucle automatique sur le M2, la GTX~1050~Ti et la RTX~3060}
 Les sous-sections suivantes détaillent, nuit par nuit, les exécutions lancées par la boucle d'amélioration automatique (branche \code{autoloop}, section~\ref{sec:harness}).
@@ -965,7 +999,7 @@ Sur la RTX~5080 réelle, le goulot d'étranglement n'est plus la vitesse de gén
 soit 3,0 à 3,9~fois le débit du 4B sur le M2. Pourtant, sur les \runsdone~runs, la boucle agent ne produit aucun driver qui passe tous les tests
 (section~\ref{sec:full_runs})~: jusqu'au 14B, la limite observée est la qualité du code généré (échecs de compilation, erreurs mémoire), pas la mémoire ni la vitesse.
 Une troisième campagne, avec la boucle plus récente (commit \code{851e10f}) à $T=0{,}7$ sur 11~graines, ne fait pas mieux~: 0~réussite sur 66~runs, avec le 4B en tête des tests passés
-(section~\ref{sec:rtx5080_c3}).
+(section~\ref{sec:rtx5080_c3}). Sur le banc SX1272 corrigé, la campagne n\textsuperscript{o}~6 (17~runs) ne fait pas mieux~: le 8B ne livre aucun driver qui compile et dure 3,1~fois plus que le 4B en médiane (section~\ref{sec:rtx5080_c6}).
 Les valeurs de mémoire au pic et de consommation électrique n'ont pas été mesurées sur les runs complets.
 
 \section{Limites}\label{sec:limites}
@@ -987,7 +1021,8 @@ Les valeurs de mémoire au pic et de consommation électrique n'ont pas été me
   \item La campagne n\textsuperscript{o}~3 n'a pas de bras à $T=0$ sur la RTX~5080~: l'écart avec les succès obtenus à $T=0$ sur le M2 ne peut pas être attribué à la température seule.
         Dix runs du 14B lancés avant que le modèle soit présent sur le pod ont échoué en 404 et sont exclus de ce décompte.
         Les « tests passés » sont ceux de la dernière tentative~; la meilleure tentative d'un run peut être meilleure (9~runs sur 66).
-  \item Jusqu'au commit \code{09568f9}, le banc SX1272 vérifiait des registres du SX1276 (section~\ref{sec:bench_erratum})~: les résultats SX1272 de ce document ne mesurent pas la conformité au SX1272.
+  \item Jusqu'au commit \code{09568f9}, le banc SX1272 vérifiait des registres du SX1276 (section~\ref{sec:bench_erratum})~: les résultats SX1272 de ce document ne mesurent pas la conformité au SX1272, sauf ceux de la campagne n\textsuperscript{o}~6 (section~\ref{sec:rtx5080_c6}).
+  \item La campagne n\textsuperscript{o}~6 s'est arrêtée au plafond de \SI{3}{h} de pod~: 17~runs sur les 24~prévus (graines 9 à 11 du 4B, 8 à 11 du 8B non jouées), et le 14B n'a pas été rejoué sur le banc corrigé.
   \item Les trois modèles de la RTX~5080 ont été chargés l'un après l'autre (un seul modèle en VRAM à la fois)~; le comportement avec plusieurs modèles résidents n'a pas été testé.
 \end{itemize}
 
@@ -996,7 +1031,7 @@ Les valeurs de mémoire au pic et de consommation électrique n'ont pas été me
   \item Corriger la dégénérescence : pénalité de répétition, génération du driver fonction par fonction, et arrêt
         anticipé quand des n-grammes se répètent.
   \item Répéter le run BME280 réussi (8/8, commit \code{1c65b7b}) et vérifier que le SX1272 passe toujours 14/14 avec la même version de la boucle, pour estimer un taux de réussite (la campagne n\textsuperscript{o}~3 à $T=0{,}7$ n'observe aucune réussite sur 66~runs)~; atteindre 11/11 en mode pas à pas (meilleur~: 5/11).
-  \item Rejouer le SX1272 sur le banc corrigé (commit \code{09568f9}), au moins 11~graines par taille, avec un bras à $T=0$.
+  \item Compléter la campagne SX1272 sur le banc corrigé (commit \code{09568f9})~: 17~runs sur 24 faits (section~\ref{sec:rtx5080_c6}), graines restantes et 14B à jouer.
   \item Débloquer le SX1272 (aucun run au-delà de 11~tests sur 14 en trois campagnes, résultats du 4B identiques avec et sans Lot~B, section~\ref{sec:rtx5080_c45})~; rejouer le 14B avec le Lot~B et ajouter un bras à $T=0$.
   \item Répéter chaque configuration pas à pas (au moins 3~lancements) et comparer des variantes de modèle équivalentes (Instruct-2507 aux trois tailles)
         pour séparer l'effet de la taille de celui de la variante~; mesurer la puissance et la VRAM sur la 3060.
@@ -1013,7 +1048,7 @@ et les modèles 8B et 14B tiennent aussi entièrement en VRAM, le 14B à \SI{80}
 bande passante mémoire. En revanche, sur les \runsdone~runs complets sur la RTX~5080, aucun ne produit un driver qui passe tous les tests~: le meilleur résultat est de
 3~tests sur 8 pour le BME280 avec Qwen3~8B, les runs du 4B échouent tous à la compilation, et aucun run du 14B ne passe un seul test. Une troisième campagne (66~runs, $T=0{,}7$, 11~graines, boucle du commit \code{851e10f}) ne produit aucune réussite non plus, et le 4B n'y est pas battu par le 8B ni le 14B (section~\ref{sec:rtx5080_c3}). Avec les correctifs des Lots~A et~B, la campagne n\textsuperscript{o}~5 obtient le premier driver complet sur la RTX~5080 (Qwen3~4B, BME280, 8/8~; 1~réussite sur 44~runs, section~\ref{sec:rtx5080_c45}). Le matériel n'est donc plus le facteur
 limitant~; le levier est la boucle agent elle-même~: avec une version plus récente de cette boucle, Qwen3~4B
-sur le M2 8~Go a produit un driver SX1272 qui passe 14 tests sur 14 (sur l'ancien banc, qui vérifiait des registres du SX1276~; section~\ref{sec:bench_erratum}), puis un driver BME280 qui passe 8 tests sur 8 (un run réussi par composant, section~\ref{sec:harness}).
+sur le M2 8~Go a produit un driver SX1272 qui passe 14 tests sur 14 (sur l'ancien banc, qui vérifiait des registres du SX1276~; section~\ref{sec:bench_erratum}), puis un driver BME280 qui passe 8 tests sur 8 (un run réussi par composant, section~\ref{sec:harness}). Sur le banc SX1272 corrigé, 17~runs sur la RTX~5080 avec la boucle du commit \code{965cdc8} ne produisent aucune réussite (meilleur~: 6~tests sur 14 avec le 4B, section~\ref{sec:rtx5080_c6}).
 Le mode pas à pas, où le harnais fournit le squelette et où le modèle écrit une fonction à la fois, rend la réussite partielle mesurable
 (5 tests sur 11 avec le 4B et avec le 14B, un seul lancement par configuration, section~\ref{sec:stepwise}).
 
