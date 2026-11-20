@@ -1,5 +1,9 @@
 # RegPilot
 
+[![Vidéo de présentation RegPilot (1:57)](docs/img/video-thumb.jpg)](https://github.com/NICOLASOscar/regpilot/releases/download/video-pitch/regpilot-pitch.mp4)
+
+🎬 **[Vidéo de présentation (1:57, sous-titres FR)](https://github.com/NICOLASOscar/regpilot/releases/download/video-pitch/regpilot-pitch.mp4)** · [page de la release](https://github.com/NICOLASOscar/regpilot/releases/tag/video-pitch)
+
 > Le copilote local qui lit les registres à ta place : une datasheet en entrée, un driver C qui compile et passe ses tests en sortie, avec les pages citées. 100 % local, aucune API cloud.
 
 Projet pour l'ASUS Agent Computer Challenge (catégorie Developer).
@@ -7,8 +11,6 @@ Projet pour l'ASUS Agent Computer Challenge (catégorie Developer).
 ![Démo : run BME280 réel, accéléré](docs/img/demo-bme280.gif)
 
 *Rejeu accéléré d'un run réel (campagne 5, 16/11, RTX 5080 louée) : 6 recherches dans la datasheet, 7 tentatives, 8/8 tests en 148 s. Chaque ligne vient du `trace.jsonl` du run ; GIF généré par `bench/replay_gif.py`, sans appel au LLM.*
-
-🎬 **Vidéo de présentation (1:57, sous-titres FR)** : [regpilot-pitch.mp4](https://github.com/NICOLASOscar/regpilot/releases/download/video-pitch/regpilot-pitch.mp4) · [page de la release](https://github.com/NICOLASOscar/regpilot/releases/tag/video-pitch)
 
 ## Pourquoi
 
