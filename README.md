@@ -1,8 +1,8 @@
 # RegPilot
 
-[![Vidéo de présentation RegPilot (1:57)](docs/img/video-thumb.jpg)](https://github.com/NICOLASOscar/regpilot/releases/download/video-pitch/regpilot-pitch.mp4)
+https://github.com/user-attachments/assets/28d3d246-0e2b-41ce-b2ae-1de21ba65a2a
 
-🎬 **[Vidéo de présentation (1:57, sous-titres FR)](https://github.com/NICOLASOscar/regpilot/releases/download/video-pitch/regpilot-pitch.mp4)** · [page de la release](https://github.com/NICOLASOscar/regpilot/releases/tag/video-pitch)
+🎬 Vidéo de présentation (1:57, sous-titres FR) · [version pleine qualité + SRT (release)](https://github.com/NICOLASOscar/regpilot/releases/tag/video-pitch)
 
 > Le copilote local qui lit les registres à ta place : une datasheet en entrée, un driver C qui compile et passe ses tests en sortie, avec les pages citées. 100 % local, aucune API cloud.
 
