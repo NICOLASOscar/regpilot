@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install (same commands as the README)
+        run: |
+          pip install -e . pytest
+          cp config.example.yaml config.yaml
+          regpilot --help
+      - name: make check (Python tests, C testbenches, agent-written BME280 driver 8/8)
+        run: make check

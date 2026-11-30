@@ -8,6 +8,8 @@ https://github.com/user-attachments/assets/28d3d246-0e2b-41ce-b2ae-1de21ba65a2a
 
 Projet pour l'ASUS Agent Computer Challenge (catégorie Developer).
 
+[![CI](https://github.com/NICOLASOscar/regpilot/actions/workflows/ci.yml/badge.svg)](https://github.com/NICOLASOscar/regpilot/actions/workflows/ci.yml)
+
 **En bref**
 
 - **Ce que ça fait** : un agent local lit la datasheet (RAG avec n° de page), écrit le driver C, le compile avec gcc + sanitizers, le teste contre un mock des registres et se corrige seul.
@@ -82,7 +84,7 @@ pip install -e . pytest
 make check
 ```
 
-`make check` lance les tests Python de la boucle agent, compile les bancs de test C et les mocks, puis recompile le driver BME280 **écrit par l'agent** ([examples/bme280-m2/](examples/bme280-m2/) : code, `result.json` et `trace.jsonl` du run du 15/11 sur le M2) et rejoue ses tests sous AddressSanitizer/UBSan : `RESULT 8/8 tests passed (43/43 checks)`.
+`make check` lance les tests Python de la boucle agent, compile les bancs de test C et les mocks, puis recompile le driver BME280 **écrit par l'agent** ([examples/bme280-m2/](examples/bme280-m2/) : code, `result.json` et `trace.jsonl` du run du 15/11 sur le M2) et rejoue ses tests sous AddressSanitizer/UBSan : `RESULT 8/8 tests passed (43/43 checks)`. La même vérification tourne en CI à chaque push.
 
 ## Utilisation
 
