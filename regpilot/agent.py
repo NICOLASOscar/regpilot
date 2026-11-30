@@ -1814,7 +1814,7 @@ def _drop_stray_parens(stderr: str, code: str) -> tuple[str, list[str]]:
     """Delete the single ')' that closes nothing in a one-line statement the compiler cut
     with `expected ';' before ')'`. The _paren_hints text did not help: qwen3:4b resent the
     BME280 temperature line with one surplus ')' in attempts 1, 2 and 7
-    (bme280-20261113-001444-100_95_238_81) and 3-5 (..._100_112_166_114): 6 of 16 attempts
+    (bme280-20261113-001444-pc-1050ti) and 3-5 (..._mac-m2): 6 of 16 attempts
     lost to one character. The surplus comes from dropping the '(' of `((type)x)` but
     keeping its ')', so the first ')' that drives the depth below 0 is the one to delete.
     Only exact single-surplus, single-line cases are touched; returns (code, fixed lines)."""
@@ -1842,7 +1842,7 @@ def _drop_stray_parens(stderr: str, code: str) -> tuple[str, list[str]]:
 def _widen_byte_calls(stderr: str, code: str, component: str) -> tuple[str, list[str]]:
     """Rewrite rd()/wr() calls that pass one extra (length) argument into the HAL block
     call they mean. The arity hint of _arg_count_hints did not stick: qwen3:4b wrote
-    rd(i2c_addr, 0x88, buf1, 26) in its last attempt (bme280-20261113-081630-100_95_238_81
+    rd(i2c_addr, 0x88, buf1, 26) in its last attempt (bme280-20261113-081630-pc-1050ti
     attempt 8) after attempt 7 compiled with hal_i2c_read(i2c_addr, 0x88, buf1, 26), and the
     run ended on a compile error. The harness helpers are thin wrappers of the HAL call with
     the same leading arguments, so `rd(a, r, buf, n)` -> `hal_<bus>_read(a, r, buf, n)` is
