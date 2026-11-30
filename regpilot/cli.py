@@ -53,5 +53,25 @@ def generate(component: str, model: str = typer.Option(None, help="Override the 
     raise typer.Exit(0 if r.success else 1)
 
 
+def main():
+    """Entry point: short error messages for the usual setup problems instead of tracebacks."""
+    try:
+        app()
+    except FileNotFoundError as e:
+        typer.echo(f"Erreur : {e}", err=True)
+        raise SystemExit(2)
+    except Exception as e:
+        if type(e).__name__ in ("ConnectError", "ConnectionError", "ConnectTimeout"):
+            from .config import load_config
+            try:
+                host = load_config().ollama_host
+            except Exception:
+                host = "?"
+            typer.echo(f"Erreur : Ollama injoignable ({host}). Lancez `ollama serve` "
+                       "ou corrigez ollama_host dans config.yaml.", err=True)
+            raise SystemExit(3)
+        raise
+
+
 if __name__ == "__main__":
-    app()
+    main()

@@ -16,7 +16,7 @@ dependencies = [
 ui = ["gradio>=4"]
 
 [project.scripts]
-regpilot = "regpilot.cli:app"
+regpilot = "regpilot.cli:main"
 
 [build-system]
 requires = ["setuptools>=68"]

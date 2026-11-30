@@ -20,3 +20,4 @@ workspace/
 
 # notes perso (stratégie, planning) : jamais publiées
 private/
+build/

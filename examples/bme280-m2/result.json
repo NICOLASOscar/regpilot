@@ -1,0 +1,18 @@
+{
+  "component": "bme280",
+  "model": "qwen3:4b-instruct-2507-q4_K_M",
+  "success": true,
+  "attempts": 7,
+  "turns": 13,
+  "seconds": 1020.4,
+  "tests": "RESULT 8/8 tests passed (43/43 checks)",
+  "run_dir": "workspace/autoloop/bme280-20261115-130627",
+  "tokens_prompt": 60826,
+  "tokens_gen": 11624,
+  "llm_seconds": 1012.4,
+  "tool_calls": {
+    "search_datasheet": 5,
+    "focus_turns": 4,
+    "read_page": 1
+  }
+}

@@ -8,6 +8,13 @@ https://github.com/user-attachments/assets/28d3d246-0e2b-41ce-b2ae-1de21ba65a2a
 
 Projet pour l'ASUS Agent Computer Challenge (catégorie Developer).
 
+**En bref**
+
+- **Ce que ça fait** : un agent local lit la datasheet (RAG avec n° de page), écrit le driver C, le compile avec gcc + sanitizers, le teste contre un mock des registres et se corrige seul.
+- **Ce qui marche** : un driver BME280 complet (8/8 tests) écrit par Qwen3 4B, sur un MacBook Air M2 8 Go comme sur une RTX 5080. Le SX1272 (LoRa, 169 vérifications) n'est pas encore résolu.
+- **Ce qu'on a appris** : sur plus de 200 runs mesurés, le modèle 4B fait aussi bien ou mieux que 8B et 14B ; c'est la boucle agent qui limite, pas la taille du modèle.
+- **À vérifier en 1 minute, sans GPU** : `make check` recompile le driver écrit par l'agent et rejoue ses tests (voir [Vérifier sans GPU](#vérifier-sans-gpu)).
+
 ![Démo : run BME280 réel, accéléré](docs/img/demo-bme280.gif)
 
 *Rejeu accéléré d'un run réel (campagne 5, 16/11, RTX 5080 louée) : 6 recherches dans la datasheet, 7 tentatives, 8/8 tests en 148 s. Chaque ligne vient du `trace.jsonl` du run ; GIF généré par `bench/replay_gif.py`, sans appel au LLM.*
@@ -50,7 +57,9 @@ Débit de génération de Qwen3 (Q4_K_M, Ollama), mesuré par `bench/speed.py` :
 | RTX 3060 12 Go (prêtée) | ~88 tok/s | ~53 tok/s | ~33 tok/s (20–25 en run complet) |
 | RTX 5080 16 Go (louée) | 171–197 tok/s | ~96 tok/s | ~80 tok/s |
 
-Sur la RTX 5080, les trois modèles tiennent entièrement en VRAM. Une campagne de 18 runs (4B/8B/14B × 2 composants × 3) lancée avec une version plus ancienne de la boucle agent n'a produit aucun driver complet : la limite venait de la boucle, pas du matériel. Une troisième campagne sur la même carte, avec la boucle du commit `851e10f` à T=0,7 et 11 graines par configuration (3 modèles × 2 composants, 66 runs valides), n'en a produit aucun non plus : 0 réussite sur 66, et le 4B n'y est pas battu par le 8B ni le 14B (tests passés, médiane par configuration BME280/SX1272 : 4B 6/5, 8B 4/0, 14B 0/0). Les deux succès à T=0 sur le M2 (SX1272 14/14, BME280 8/8) ne disent donc rien de la robustesse de la boucle. Deux campagnes ont ensuite mesuré les correctifs de la boucle sur la même carte : avec le Lot A (commit `b64a9c7`, 66 runs), 0 réussite ; avec les Lots A et B (commit `65cc595`, 4B et 8B, 44 runs), 1 réussite : Qwen3 4B produit un driver BME280 qui passe 8 tests sur 8. C'est le premier driver complet obtenu sur la RTX 5080. Le SX1272 reste bloqué (au plus 9 tests sur 14 sur l'ancien banc, qui vérifiait des registres du SX1276). Sur le banc SX1272 corrigé, une sixième campagne (commit `965cdc8`, 4B et 8B, 17 runs sur 24 prévus, arrêtée au plafond de 3 h de pod) donne 0 réussite : au mieux 6 tests sur 14 avec le 4B ; le 8B ne livre aucun driver qui compile. Données par run : [campagne 3](docs/data/rtx5080_campaign3.csv), [campagne 4](docs/data/rtx5080_campaign4.csv), [campagne 5](docs/data/rtx5080_campaign5.csv), [campagne 6](docs/data/rtx5080_campaign6.csv). Rapport complet : [docs/hardware-study.pdf](docs/hardware-study.pdf) (source `docs/hardware-study.tex`, compilable avec `tectonic`).
+Sur la RTX 5080, les trois modèles tiennent en VRAM, et **le 4B n'est battu ni par le 8B ni par le 14B** : sur 66 runs à T=0,7, médiane de tests passés 6/5 (BME280/SX1272) pour le 4B, 4/0 pour le 8B, 0/0 pour le 14B. Plus gros ne veut pas dire meilleur : la limite vient de la boucle agent, pas du matériel. 6 campagnes (plus de 200 runs) ont mesuré les versions successives de la boucle : 0 réussite jusqu'à la campagne 4, puis 1 sur 44 avec les Lots A + B (BME280 8/8 en 148 s), 0 sur 17 sur le banc SX1272 corrigé.
+
+Tableau des campagnes : [docs/campaigns.md](docs/campaigns.md) · données par run : [docs/data/](docs/data/) · rapport complet : [docs/hardware-study.pdf](docs/hardware-study.pdf).
 
 ## Installation
 
@@ -63,6 +72,17 @@ cp config.example.yaml config.yaml   # modèle, hôte Ollama, num_ctx, tentative
 ```
 
 Les datasheets ne sont pas versionnées (copyright). Téléchargez-les et placez-les dans `datasheets/` (voir [datasheets/README.md](datasheets/README.md) pour les versions et les SHA-256).
+
+## Vérifier sans GPU
+
+Sans Ollama ni datasheet, avec seulement Python et gcc :
+
+```bash
+pip install -e . pytest
+make check
+```
+
+`make check` lance les tests Python de la boucle agent, compile les bancs de test C et les mocks, puis recompile le driver BME280 **écrit par l'agent** ([examples/bme280-m2/](examples/bme280-m2/) : code, `result.json` et `trace.jsonl` du run du 15/11 sur le M2) et rejoue ses tests sous AddressSanitizer/UBSan : `RESULT 8/8 tests passed (43/43 checks)`.
 
 ## Utilisation
 
@@ -83,11 +103,12 @@ Le driver, les journaux et le rapport du run sont écrits dans `workspace/`.
 - `hal/` : HAL minimale + mocks SX1272 / BME280
 - `tests/` : tests C écrits à la main
 - `bench/` : mesures de débit, évaluation du RAG, résultats (`bench/results/`)
-- `docs/` : architecture, étude matérielle
+- `examples/` : driver BME280 écrit par l'agent, avec sa trace complète
+- `docs/` : architecture, campagnes, étude matérielle
 
 ## Limites connues
 
-- Un seul run réussi par composant pour l'instant : le taux de réussite reste à mesurer.
+- Taux de réussite encore faible : BME280 réussi 1 fois sur 44 runs sur RTX 5080 (et 1 fois sur le M2) ; SX1272 0 réussite sur 17 runs sur le banc corrigé (au mieux 6/14 tests). Le seul succès SX1272 date de l'ancien banc, qui vérifiait des registres du SX1276.
 - BME280 : les formules de compensation (entiers signés 32/64 bits) et l'indexation des octets de calibration restent le point dur (104 runs en échec avant le premier 8/8).
 - Deux composants seulement, testés contre des mocks, pas encore sur carte réelle.
 - Un run complet prend 30 à 40 min sur un M2 8 Go avec le modèle 4B.
